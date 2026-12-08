@@ -113,8 +113,8 @@ static void testBad() {
 }
 
 // A table captured from a real card of another die (docs/logs/navi33/rx7600-frame121, an RX 7600 on Linux; run from the repository root, as `make test` does).
-// It must read as GC 11.0.2 / DCN 3.2.1 / MP0 and MP1 13.0.7 / SDMA 6.0.2. It matches the Navi 33 row for the RX 7600 (1002:7480, 8176 MB of VRAM) and no other ID or
-// memory size; that board has no write stages, so the probe stays read-only on it.
+// It must read as GC 11.0.2 / DCN 3.2.1 / MP0 and MP1 13.0.7 / SDMA 6.0.2. It matches the Navi 33 rows for the RX 7600 (8176 MB) and the RX 7600 XT
+// (16368 MB, the same 1002:7480) and no other ID or memory size; neither board has the generic write path, so the probe stays read-only on them.
 static void testRealNavi33() {
     FILE *f = fopen("docs/logs/navi33/rx7600-frame121/amdgpu_discovery.bin", "rb");
     if (!f) { printf("skipped: the Navi 33 capture is not in this checkout\n"); return; }
@@ -134,7 +134,12 @@ static void testRealNavi33() {
     CHECK(a && !strcmp(a->name, "Navi 33") && board && !strcmp(board->model, "AMD Radeon RX 7600") && board->vram_mb == 8192);
     CHECK(board && board->write_ok == 0 && !board->replay && board->psp_tmr_mb == 8128 && (uint64_t)board->psp_tmr_mb < board->vram_mb);
     CHECK(a && a->drm_info && a->drm_info->dev_info[0] == 0x80 && a->drm_info->dev_info[1] == 0x74 && a->drm_info->fw_count == 16);
-    CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr, 16368));       // right ID, the memory of another card
+    // The RX 7600 XT shares the PCI ID and has 16 GB; the memory size picks its row.
+    const rn_asic_board *xt = nullptr;
+    const rn_asic *axt = rn_asic_lookup(t.data(), len, 0x7480, &xt, 16368);
+    CHECK(axt == a && xt && !strcmp(xt->model, "AMD Radeon RX 7600 XT") && xt->vram_mb == 16384 && xt->write_ok == 0 && !xt->replay);
+    CHECK(xt && xt->psp_tmr_mb == 0);                                     // not captured yet: rednavi_psp_tmr_off_mb
+    CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr, 12272));        // 12 GB is no Navi 33 board
     CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr, 4080));
 }
 
