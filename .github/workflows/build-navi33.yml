@@ -83,6 +83,9 @@ jobs:
           if [ "$SKIP_TESTS" = "true" ]; then set -- "$@" --skip-tests; fi
           sh scripts/build_navi33.sh "$@"
 
+      - name: Verify kexts
+        run: sh scripts/verify_navi33_kexts.sh "build/${CONFIG}-navi33"
+
       - name: Build Metal plug-in
         if: env.SKIP_METAL != 'true'
         run: |
@@ -94,6 +97,10 @@ jobs:
           else
             make mtl RN_OUT_SUFFIX=-navi33
           fi
+
+      - name: Verify Metal plug-in
+        if: env.SKIP_METAL != 'true'
+        run: sh scripts/verify_navi33_kexts.sh "build/${CONFIG}-navi33"
 
       - name: Package
         run: |

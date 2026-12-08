@@ -64,8 +64,9 @@ Actions > build-navi33 > Run workflow. Set `vbios_size` to generate `dmub_fw.h`,
 empty for a build without the display stages. The workflow runs the host tests, builds the Metal
 plug-in unless `skip_metal` is set, and uploads `RedNavi33-Release.tar.gz` (or `-Debug`). The
 artifact is a tar because GitHub does not keep the executable bit on uploaded files: extract it
-on the Mac before installing. It also runs on every push to `main` that touches the driver. On a
-fork, enable Actions once in the Actions tab first: GitHub disables workflows on forks.
+on the Mac, run `sh scripts/verify_navi33_kexts.sh .`, and install from the kexts. It also runs on
+every push to `main` that touches the driver. On a fork, enable Actions once in the Actions tab
+first: GitHub disables workflows on forks.
 
 The display firmware (`dmub_fw.h`) is only generated with `--vbios-size BYTES`, because the
 header embeds the VBIOS size and the probe refuses the display stage when the card reports
@@ -126,6 +127,43 @@ the boot kernel collection.
    (`amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0`). The merged branch ran a
    Metal plug-in on macOS 26 with the RX 7800 XT, but that is not a Navi 33 result; confirm the
    setting on the Tahoe test machine.
+
+## First hardware run
+
+This is the order that produces the evidence the rest of this guide assumes. It is read-only
+until the ladder section: the probe runs with no `rednavi_*` write arguments.
+
+1. **Check the build or the CI artifact.**
+   ```
+   sh scripts/verify_navi33_kexts.sh .                 # in the extracted artifact
+   sh scripts/verify_navi33_kexts.sh build/Release-navi33
+   ```
+   It checks the four kexts are signed, are x86_64, that `RedNavi.kext` matches `1002:7480`, and
+   that the RX 7600 XT row is in the binary.
+2. **Probe only.** Install `RedNavi.kext` through OpenCore with the monitor on the integrated GPU
+   (see Install above), boot with no `rednavi_*` arguments, and capture:
+   ```
+   ioreg -rn RedNaviProbe -l -x > ioreg-xt.txt
+   grep -E '"model"|"VRAM,totalMB"|"write-stages"' ioreg-xt.txt
+   python3 tools/check_vbios.py ioreg-xt.txt
+   python3 tools/compare_discovery.py ioreg-xt.txt docs/logs/navi33/ip_discovery.txt
+   ```
+   Expected: `AMD Radeon RX 7600 XT`, `VRAM,totalMB` 16368, `write-stages` no, the Navi 33 IP
+   discovery, and the VBIOS length in bytes. Save the length; it is the `vbios_size` input for a
+   later build with `dmub_fw.h`. If the reported VRAM is not 16368, stop: the XT row's lookup
+   value needs the card's real number first.
+3. **Capture the PSP TMR offset on Linux.**
+   ```
+   sudo dmesg > dmesg-xt.txt
+   python3 tools/parse_psp_tmr.py dmesg-xt.txt
+   ```
+   It prints the `rednavi_psp_tmr_off_mb=<MB>` value from the card's own
+   `reserve ... for PSP TMR` line. Do not use the 16320 MB guess.
+4. **Rung 1.** Boot with the rung 1 arguments below, including the captured offset. One rung per
+   boot; read `ladder33` from `ioreg` and `nvram rednavi-trace` after the boot.
+
+The current CI artifact has the PSP, SMU, GC and SDMA firmware but no `dmub_fw.h`; that is enough
+for the probe and rungs 1 to 4. Rebuild with `vbios_size` only for the display/DMCUB stages.
 
 ## The ladder on a 16 GB board
 

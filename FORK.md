@@ -20,6 +20,8 @@ has not run on the hardware.
 | Firmware fetch and header generation (linux-firmware, git-ignored) | `scripts/fetch_navi33_firmware.py` |
 | One-command Navi 33 build for macOS | `scripts/build_navi33.sh` |
 | Remote Navi 33 build with firmware and artifacts (GitHub Actions) | `.github/workflows/build-navi33.yml` |
+| Pre-install check of the kexts (signature, arch, `1002:7480`, XT row) | `scripts/verify_navi33_kexts.sh` |
+| PSP TMR offset from the XT's Linux dmesg | `tools/parse_psp_tmr.py` |
 | Board guide: build, install, ladder, limits, Tahoe checklist | `docs/NAVI33_RX7600XT.md` |
 
 Ported from `RedNavi-main`, which is ahead on Navi 33 evidence:
