@@ -1,0 +1,154 @@
+# SPDX-License-Identifier: BSD-3-Clause
+# Copyright (c) 2026 RedNavi33 contributors
+#
+# Remote Navi 33 build: fetch the RX 7600 / RX 7600 XT firmware, run the host tests and build
+# the four kexts (and the Metal plug-in) on a macOS runner, then upload a tar.gz.
+#
+# Run it from Actions > build-navi33 > Run workflow. The artifact is tarred because GitHub does
+# not keep the executable bit on uploaded files; extract it on the Mac before installing.
+#
+# The kexts embed AMD firmware fetched from linux-firmware at build time. AMD's LICENSE.amdgpu
+# allows binary redistribution; do not commit the artifact or the generated headers to the repo.
+name: build-navi33
+
+on:
+  workflow_dispatch:
+    inputs:
+      config:
+        description: Build configuration
+        type: choice
+        options:
+          - Release
+          - Debug
+        default: Release
+      vbios_size:
+        description: VBIOS size in bytes for dmub_fw.h (optional; see the probe's vbios property)
+        type: string
+        required: false
+        default: ""
+      skip_tests:
+        description: Skip the host tests
+        type: boolean
+        default: false
+      skip_metal:
+        description: Skip the Metal plug-in bundle and mtl_probe
+        type: boolean
+        default: false
+  push:
+    branches: [main]
+    paths:
+      - "RedNavi/**"
+      - "RedNaviFB/**"
+      - "RedNaviAccel/**"
+      - "RedNaviAccel2/**"
+      - "RedNaviMTL/**"
+      - "compat/**"
+      - "tests/**"
+      - "tools/**"
+      - "scripts/**"
+      - "mesa-bridge/test/**"
+      - "Makefile"
+      - ".github/workflows/build-navi33.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-navi33-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  navi33:
+    name: Navi 33 (${{ inputs.config || 'Release' }})
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      CONFIG: ${{ inputs.config || 'Release' }}
+      VBIOS_SIZE: ${{ inputs.vbios_size }}
+      SKIP_TESTS: ${{ inputs.skip_tests || 'false' }}
+      SKIP_METAL: ${{ inputs.skip_metal || 'false' }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build kexts (firmware, tests, Navi 33)
+        run: |
+          set -eu
+          case "${VBIOS_SIZE:-}" in
+            "") ;;
+            *[!0-9]*) echo "vbios_size must be a decimal byte count" >&2; exit 2 ;;
+          esac
+          set --
+          if [ "$CONFIG" = "Debug" ]; then set -- "$@" --debug; fi
+          if [ -n "${VBIOS_SIZE:-}" ]; then set -- "$@" --vbios-size "$VBIOS_SIZE"; fi
+          if [ "$SKIP_TESTS" = "true" ]; then set -- "$@" --skip-tests; fi
+          sh scripts/build_navi33.sh "$@"
+
+      - name: Build Metal plug-in
+        if: env.SKIP_METAL != 'true'
+        run: |
+          set -eu
+          brew install vulkan-headers
+          export C_INCLUDE_PATH="$(brew --prefix)/include"
+          if [ "$CONFIG" = "Debug" ]; then
+            make DEBUG=1 mtl RN_OUT_SUFFIX=-navi33
+          else
+            make mtl RN_OUT_SUFFIX=-navi33
+          fi
+
+      - name: Package
+        run: |
+          set -eu
+          out="build/${CONFIG}-navi33"
+          {
+            echo "RedNavi33 build"
+            echo "commit: ${GITHUB_SHA}"
+            echo "config: ${CONFIG}"
+            echo "vbios_size: ${VBIOS_SIZE:-not given}"
+            if [ "$SKIP_METAL" = "true" ]; then
+              echo "metal_plugin: skipped"
+            elif [ -d "$out/RedNaviMTLDriver.bundle" ]; then
+              echo "metal_plugin: built"
+            else
+              echo "metal_plugin: not built"
+            fi
+            echo "runner: $(uname -m), macOS $(sw_vers -productVersion)"
+            echo "clang: $(clang --version | head -n 1)"
+            if [ -f fw/navi33/MANIFEST.txt ]; then
+              echo
+              cat fw/navi33/MANIFEST.txt
+            fi
+          } > "$out/build-info.txt"
+
+          files="RedNavi.kext RedNaviFB.kext RedNaviAccel.kext RedNaviAccel2.kext build-info.txt"
+          if [ -d "$out/RedNaviMTLDriver.bundle" ] && [ -f "$out/mtl_probe" ]; then
+            files="$files RedNaviMTLDriver.bundle mtl_probe"
+          fi
+          COPYFILE_DISABLE=1 tar -czf "RedNavi33-${CONFIG}.tar.gz" -C "$out" $files
+          shasum -a 256 "RedNavi33-${CONFIG}.tar.gz" | tee "RedNavi33-${CONFIG}.sha256"
+          ls -lh "RedNavi33-${CONFIG}.tar.gz"
+
+      - uses: actions/upload-artifact@v5
+        with:
+          name: RedNavi33-${{ env.CONFIG }}
+          path: |
+            RedNavi33-${{ env.CONFIG }}.tar.gz
+            RedNavi33-${{ env.CONFIG }}.sha256
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### RedNavi33 ${CONFIG}"
+            echo ""
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Runner: $(uname -m), macOS $(sw_vers -productVersion)"
+            echo "- Artifact: \`RedNavi33-${CONFIG}\`"
+            echo "- VBIOS size: ${VBIOS_SIZE:-not given (display stages compiled out)}"
+            echo ""
+            echo "Extract the artifact on the Mac (tar keeps the executable bit):"
+            echo '```'
+            echo "tar xzf RedNavi33-${CONFIG}.tar.gz"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

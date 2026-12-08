@@ -69,7 +69,7 @@ The RX 7800 XT is the only board the kext writes to. The RX 7700 XT (same die an
 
 ## Building
 
-Needs macOS with the Xcode command-line tools, or just push to GitHub: `.github/workflows/build.yml` builds Debug and Release on a macOS runner and uploads the kext.
+Needs macOS with the Xcode command-line tools, or just push to GitHub: `.github/workflows/build.yml` builds Debug and Release on a macOS runner and uploads the kexts. It does not fetch firmware, so the firmware stages are compiled out. For the Navi 33 build with the card's firmware, run the **build-navi33** workflow (Actions > build-navi33 > Run workflow); it fetches the firmware, runs the host tests and uploads `RedNavi33-Release.tar.gz` with the four kexts and the Metal plug-in. On a fork, enable Actions once in the Actions tab first: GitHub disables workflows on forks.
 
 ```
 sh scripts/bootstrap.sh

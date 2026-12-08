@@ -59,6 +59,14 @@ The script:
 `--debug` builds `build/Debug-navi33/`. `--no-fetch` fails instead of downloading; `--fw-dir DIR`
 uses headers already in `DIR`.
 
+**Remote build.** `.github/workflows/build-navi33.yml` does the same on a GitHub macOS runner:
+Actions > build-navi33 > Run workflow. Set `vbios_size` to generate `dmub_fw.h`, or leave it
+empty for a build without the display stages. The workflow runs the host tests, builds the Metal
+plug-in unless `skip_metal` is set, and uploads `RedNavi33-Release.tar.gz` (or `-Debug`). The
+artifact is a tar because GitHub does not keep the executable bit on uploaded files: extract it
+on the Mac before installing. It also runs on every push to `main` that touches the driver. On a
+fork, enable Actions once in the Actions tab first: GitHub disables workflows on forks.
+
 The display firmware (`dmub_fw.h`) is only generated with `--vbios-size BYTES`, because the
 header embeds the VBIOS size and the probe refuses the display stage when the card reports
 another size. The size is the length of the `vbios` property the probe publishes or of the PCI
