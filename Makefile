@@ -191,5 +191,6 @@ test:
 	./build/asic_test
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
+	python3 -I tests/host/parse_psp_tmr_test.py
 
 .PHONY: all clean test mtl
