@@ -8,6 +8,13 @@ done before any macOS Tahoe (Darwin 25) claim.
 RX 7600, which has run the ladder, RADV and the Metal suite on macOS 15 with its display on the
 integrated GPU. Treat every XT result as new evidence, not as a port of the 7600 result.
 
+**Metal 3/4 from upstream.** The fork now merges upstream's `feat/metal3-metal4` (2026-12-06):
+Metal 3 argument buffers, residency sets, shared textures, Metal I/O, visible function tables,
+indirect command buffers, Metal 3 reporting, and the macOS 26 (Tahoe) Dock and Liquid Glass
+fixes. Those were developed and tested on the RX 7800 XT (Navi 32) on macOS 26.7.3, not on a
+Navi 33 board. They do not add a Navi 33 display replay and do not change either row's
+`write_ok`.
+
 ## The board and how it is matched
 
 The RX 7600 and RX 7600 XT are the same die (Navi 33, GC 11.0.2, DCN 3.2.1, MP0/MP1 13.0.7,
@@ -108,8 +115,9 @@ the boot kernel collection.
    is not driving a screen; reading them has hung an RX 7600 (`device lost from bus`).
 4. **AMFI / Metal plug-in.** Per `docs/M6_ACCELERATOR_STUDY.md`, loading the Metal plug-in
    bundle into WindowServer needs AMFI relaxed
-   (`amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0`). That combination is
-   untested on Tahoe.
+   (`amfi_get_out_of_my_way=0x1 amfi=0x80 ipc_control_port_options=0`). The merged branch ran a
+   Metal plug-in on macOS 26 with the RX 7800 XT, but that is not a Navi 33 result; confirm the
+   setting on the Tahoe test machine.
 
 ## The ladder on a 16 GB board
 
@@ -175,7 +183,8 @@ Verified on the RX 7600 (8 GB, macOS 15, display on the iGPU):
 - rungs 1, 2, 3 and 4a-4c, including PSP/SMU, GC firmware and RLC autoload, GFXHUB, SDMA0,
   graphics and compute rings, the MES and a user-client shader dispatch;
 - RADV Vulkan compute and graphics (`vk_dispatch`, `vk_draw`) and the `ac_drm_*` bridge;
-- all 14 Metal tests, four consecutive boots, with the accelerator attached late.
+- all 14 Metal tests, four consecutive boots, with the accelerator attached late (the earlier
+  suite; the Metal 3/4 tests merged from upstream have not run on a Navi 33).
 
 Not verified on the RX 7600 XT:
 
@@ -189,6 +198,8 @@ Not verified on any Navi 33:
 
 - native display output, WindowServer composition on the card, or Metal presentation through the
   card's display pipe;
+- the Metal 3/4 features and macOS 26 fixes merged from `feat/metal3-metal4` (they were run on
+  the RX 7800 XT, not on a Navi 33);
 - the display replay table (none exists; issue #26).
 
 Known cosmetic gap: the Mesa bridge names `0x7480` "AMD Radeon RX 7600"
@@ -201,10 +212,12 @@ regenerated from the Mesa tree.
 
 ## macOS Tahoe (Darwin 25) checklist
 
-No part of this tree has run on Tahoe. The kexts, the accelerator ABI and the Metal plug-in were
-developed against macOS 15 (`IOAcceleratorFamily2` 485; the ABI document was generated on
-15.7.3, kernel 24.6.0, and object sizes probed on 15.8.2). Before claiming Tahoe support,
-re-measure each of these on the Tahoe machine:
+The merged `feat/metal3-metal4` branch has run on macOS 26.7.3 (Tahoe, 25G342) with an RX 7800
+XT (Navi 32), including the Dock and Liquid Glass fixes. No Navi 33 board has run on Tahoe. The
+Navi 33 kexts, accelerator ABI and Metal plug-in were developed against macOS 15
+(`IOAcceleratorFamily2` 485; the ABI document was generated on 15.7.3, kernel 24.6.0, and object
+sizes probed on 15.8.2). Before claiming Navi 33 Tahoe support, re-measure each of these on the
+Tahoe machine with the card:
 
 1. **Boot collection injection.** Confirm OpenCore injects `RedNavi.kext` on Tahoe and the probe
    matches. A plist or symbol mismatch shows up only as `Prelinked injection ... - Invalid
@@ -228,9 +241,11 @@ re-measure each of these on the Tahoe machine:
 5. **Metal plug-in.** Confirm `MTLCopyAllDevices` sees the RADV device, `-isHeadless` answers NO,
    and `WSSystemCanCompositeWithMetal` takes the Metal path after the accelerator attaches
    (restart WindowServer by hand until the boot-time race is fixed). Re-run
-   `scripts/run_all_metal_tests.sh` and the `tools/ws_*` traces. Tahoe's Metal shader compiler
-   may emit a newer AIR version: test `tools/air_translate_test.c` and `tools/metallib_dump.c`
-   against the translator in `M6_AIR_TRANSLATOR_LICENCE.md`.
+   `scripts/run_all_metal_tests.sh` and the `tools/ws_*` traces. The merged branch's Metal 3/4
+   and macOS 26 tests are the baseline; they were run on the RX 7800 XT, so repeat them with the
+   Navi 33 card. Tahoe's Metal shader compiler may emit a newer AIR version: test
+   `tools/air_translate_test.c` and `tools/metallib_dump.c` against the translator in
+   `M6_AIR_TRANSLATOR_LICENCE.md`.
 6. **AMFI and SIP.** Re-check that the boot-args and `csr-active-config` still let WindowServer
    load a third-party bundle on Tahoe, and that the approval flow for AuxKC extensions has not
    changed.

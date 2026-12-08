@@ -10,12 +10,12 @@
 static const struct rn_asic_board kNavi33Boards[] = {
     // Gigabyte RX 7600: the Linux log says 8176M of VRAM and "reserve 0x1300000 from 0x81fc000000 for PSP TMR", so the TMR is at 0x1fc000000 = 8128 MB.
     // No display replay yet: the capture lights DIG front end 0 (SYMCLKA), the Navi 32 table drives DIG4, and the DCN version is 3.2.1, not the 3.2.0 of that table.
-    {0x7480, "AMD Radeon RX 7600", 8192, nullptr, 0, {0, 0, 0, 0, 0, 0}, 8128, 0},
+    {0x7480, "AMD Radeon RX 7600", 8192, nullptr, 0, {0, 0, 0, 0, 0, 0}, 8128, 0, {0, 0, 0, 0, 0, 0}},
     // RX 7600 XT: the same die and PCI ID (1002:7480) as the RX 7600, 16 GB instead of 8 GB, so the lookup tells them apart by RCC_CONFIG_MEMSIZE (16368 MB reported).
     // Its PSP TMR offset is not captured yet; the 16 GB analogue of the 8 GB board's 8128 MB would be 16320 MB (nominal - 64 MB), but that is unverified.
     // rednavi_psp_tmr=2 therefore needs rednavi_psp_tmr_off_mb=<MB> from the card's own Linux log until a row value is confirmed. No display replay, as above.
-    {0x7480, "AMD Radeon RX 7600 XT", 16384, nullptr, 0, {0, 0, 0, 0, 0, 0}, 0, 0},
-    {0, nullptr, 0, nullptr, 0, {0, 0, 0, 0, 0, 0}, 0, 0},
+    {0x7480, "AMD Radeon RX 7600 XT", 16384, nullptr, 0, {0, 0, 0, 0, 0, 0}, 0, 0, {0, 0, 0, 0, 0, 0}},
+    {0, nullptr, 0, nullptr, 0, {0, 0, 0, 0, 0, 0}, 0, 0, {0, 0, 0, 0, 0, 0}},
 };
 
 extern const struct rn_asic kRNAsicNavi33 = {

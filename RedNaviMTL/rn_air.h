@@ -20,6 +20,13 @@
 #pragma once
 #include <stddef.h>
 #include <stdint.h>
+// The layout of the argument buffer at [[buffer(buffer_index)]] of the kernel or function entry (bitcode or text), read from its AIR metadata (rn_mtl3_argbuf.inc). kind: 0 buffer, 1
+// constant bytes, 2 texture, 3 sampler, 255 not encoded. Needs a translator library with rn_air_argument_layout (else returns 1).
+#define RN_AIR_ARG_MAX_FIELDS 64
+typedef struct { uint32_t id, offset, size, kind, count; char type_name[32]; } rn_air_arg_field;
+typedef struct { uint32_t length, align, nfields; rn_air_arg_field fields[RN_AIR_ARG_MAX_FIELDS]; } rn_air_arg_layout;
+int rn_air_argument_layout(const char *dir, const void *bitcode, size_t bytes, const char *entry, uint32_t buffer_index, rn_air_arg_layout *out, char *err, size_t errlen);
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -39,6 +46,7 @@ typedef struct {
     float lod_min, lod_max;
 } rn_air_binding;
 #define RN_AIR_DIM_MS 16
+#define RN_AIR_DIM_ADDRESS_TABLE 0x100   // a buffer binding (kind RN_AIR_BUFFER, metal_index 0xFFFF) with this dim is the table of GPU addresses of the kernel's buffers: 64-bit entry n is the address of the buffer at Metal index n (plus its offset), 32 + n the same for a buffer the kernel sees as array_ref; the plug-in fills it at each dispatch
 enum { RN_AIR_BUFFER = 0, RN_AIR_TEXTURE = 1, RN_AIR_STORAGE_IMAGE = 2, RN_AIR_SAMPLER = 3, RN_AIR_STATIC_SAMPLER = 4, RN_AIR_NULL_TEXTURE = 5, RN_AIR_COLOR_INPUT = 6 };   // 5: a texture the translator adds where the real one is absent in this variant: the plug-in binds a 1 x 1 texture; 6: a [[color(n)]] framebuffer-fetch input (metal_index n): an input attachment of the fragment stage, descriptor set 3, the plug-in binds render target n
 
 typedef struct {
@@ -96,6 +104,11 @@ int rn_air_stitch_function(const char *dir, const char *function, const rn_air_d
 // The kernel (bitcode or text) with the visible functions fns (name, LLVM text) linked in where it calls them; a function it calls that is not given returns zero. Pass the text to
 // rn_air_translate_stage_fc in place of the kernel's bitcode. Text released with rn_air_stitch_free().
 int rn_air_link_visible(const char *dir, const void *kernel, size_t bytes, const rn_air_stitch_fn *fns, unsigned nfns, char **text, size_t *text_bytes, char *err, size_t errlen);
+// rn_air_link_visible for a pipeline whose kernel may read visible function tables (-setVisibleFunctionTable:atBufferIndex:). fns are the pipeline's linked functions in order: the
+// function at position k has the handle word k + 1 (0 is the null function). A kernel that reads a table gets its table parameter turned into a buffer of 64-bit handle words, one per
+// slot, and each lookup dispatches on the word it reads, so the table can be filled after the pipeline exists. A kernel without a table is linked as rn_air_link_visible does. A
+// translator library without rn_air_link_runtime links with rn_air_link_visible, which has no tables. Text released with rn_air_stitch_free().
+int rn_air_link_runtime(const char *dir, const void *kernel, size_t bytes, const rn_air_stitch_fn *fns, unsigned nfns, char **text, size_t *text_bytes, char *err, size_t errlen);
 
 #ifdef __cplusplus
 }

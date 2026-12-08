@@ -172,3 +172,51 @@ Written, not run on any card but the 7800 XT. Until now the accelerator kext mat
 What the accelerator does without a framebuffer on the card (the tester's display is on another GPU) is not known: by the code, `start()` and the registration do not use one, the graphics control object and the display pipe are only made when a framebuffer asks for them. If Metal sees no device after the boot, `rednavi-accel2-log` on the PCI device says where it stopped.
 
 `scripts/package_metal_test.sh VKDIR OUTDIR` assembles what a test machine needs (kext, plug-in bundle with RADV, LLVM, SPIRV-Tools and the translator inside, an `install.sh` and a README); it rewrites MacPorts references so nothing is needed on the target. Checked on the 7800 XT with `tools/mtl_init_harness` and the packaged bundle: `rn_vk_selftest` 0 of 256 values wrong, device `AMD Radeon RX 7800 XT (RADV NAVI32)`. The translator library in the package is the one built on 2026-11-06 (binary only, LGPL; see `docs/M6_AIR_TRANSLATOR_LICENCE.md` before giving it to anyone).
+
+## iOS Simulator: streaks and missing shapes in path-drawn icons (2026-12-05)
+
+Symptom: in the iPhone 16e Simulator on the RX 7800 XT the icons drawn from vector paths (News, Wallet, Health heart, Photos petals, Settings gear) came out hatched, with horizontal streaks or missing shapes. The rest of the home screen was fine. Three causes, found in this order; all are checked by eye on one machine (RX 7800 XT, macOS 15.8.2 host, iOS 26.3 Simulator), not run on other cards.
+
+1. **NaN from `OpUndef` outputs.** The path coverage pass (`path_exterior_fragment`) adds signed coverage into colour target 1 (RG16Float, blend add). Its vertex shader writes `OpUndef` varyings for invalid vertices, and RADV leaves garbage or NaN in them. A NaN in the coverage target turns into 0 in the next pass (`NClamp`), which shows as hatching. `zero_undef` in `rn_vk.c` rewrites every `OpUndef` of a nullable type to `OpConstantNull` before the shader module is created (switch off: `/Users/Shared/rednavi-noundef`). The pass dump now reports NaN, Inf and values above 1 per target (`t1stats.txt`).
+2. **NaN handling.** Shaders from Metal expect NaN and Inf to survive arithmetic. `nan_preserve` adds `SignedZeroInfNanPreserve` (capability 4466, execution mode 4461) unless the module declares float controls itself (switch off: `rednavi-nonanpreserve`).
+3. **Primitive restart (the streaks).** The coverage draws are *indexed* triangle strips. Metal always restarts an indexed strip at the maximum index (0xFFFF or 0xFFFFFFFF). Vulkan does so only when `primitiveRestartEnable` is set, and the pipeline never set it, so the restart index was read as vertex 65535 and the strip was stitched through it. The triangles that came out had interpolated garbage attributes and added extra coverage along rows (raw values of -2 to -3 where -1 was right; dumped with the new `NNN_t1raw_WxH.bin`). `rn_vk.c` now sets `primitiveRestartEnable` for line and triangle strips. Non-indexed draws are not affected.
+
+What did not matter, tried and removed or left off: RADV `nobinning`, `nongg`, `nodcc`, fast-math decorations, `NoContraction`, extra render-pass restarts, a per-draw snapshot of the feedback target, drawing the strip as independent quads. Lesson: the pass dump's `draws.txt` did not say that a draw was indexed, and the first week of the search assumed sequential vertices. It now carries cull mode and winding as well.
+
+Out of memory: when `vkAllocateMemory` fails (device or host memory) the plug-in frees the idle images and the small buffers it keeps for reuse and tries once more. This was built but never triggered on hardware, since the kext's `rednavi_bo_budget_mb=4096` leaves room; the per-process cap `RN_BUFFER_BUDGET_MB` still fails an allocation outright.
+
+Credits: none of this uses darrenintr's code. The Simulator pipeline fixes before it (vertex-only pipelines, vertex buffer indices up to 30, pipelines without a fragment function) follow their `RedNavi_navi33` work and are credited in the README.
+
+## macOS 26 (Tahoe): Dock and Finder icons (2026-12-06)
+
+Symptom on the desktop (RX 7800 XT, macOS 26.7.3 25G342): several Dock icons were wrong. Finder was a plain blue square and Brave a shield with no lion. The App Store was a washed-out light blue tile. The same icons drawn on the CPU were right. On macOS 26, iconservicesagent and `com.apple.dock.extra` compose each icon with RenderBox (`primitive_image`, `primitive_custom_fragment` with linked visible functions, `alpha_effect`, blur filters) and Core Image stitched kernels. Four changes in `RedNaviMTL/`. The result was checked by eye on the desktop and in the pass dumps of iconservicesagent; it has not been run on other cards.
+
+1. **Visible functions.** RenderBox's `custom_effect_fragment` and `primitive_custom_fragment` call functions by `@<name>.MTL_VISIBLE_FN_REF`. The functions the pipeline names in `MTLLinkedFunctions` are now linked into the stage's module before it is translated.
+2. **Pipelines for the pass's formats.** SkyLight's pipelines name a 10-bit target and draw into 8-bit BGRA surfaces. Metal on Apple GPUs does not mind; a Vulkan render pass does. A pipeline is made again for the formats the pass has (`renderForPrimitive:...targets:count:`).
+3. **A pass that clears a target and samples it.** On Apple's tile GPUs the clear happens in tile memory, so a draw that samples the same texture reads it as it was before the pass. Here the clear went into the image first and the draw read black. That lost the icon glyphs and blackened the downsample pass of the glass backdrop. `scratch_for_cleared_target` in `rn_vk.c` gives such a target a scratch image: the scratch is cleared and drawn into, the draws sample the untouched target, and the scratch is copied into the target after the pass. This fixed Finder, Brave, Settings and the others.
+4. **The descriptor swizzle.** RenderBox makes its glyph masks as RG8Unorm textures with `MTLTextureDescriptor.swizzle` set to R, R, R, G (luminance and alpha). The plug-in ignored the descriptor's swizzle (views already handled theirs), so the App Store's "A" was sampled with the wrong channels. `rn_vk_image_set_swizzle` now remakes the image's sampling view with the swizzle. The attachment and storage view (`view0`) keeps the identity, since an attachment view must not swizzle. A swizzled image does not go back into the image pool.
+
+Tools:
+- `tools/ci_icon_test.m` renders Core Image graphs like the icon services' (source over, source in, blur, scaled layers) on the RedNavi device and on Core Image's CPU renderer, then compares them. All cases matched, which pointed away from Core Image and towards RenderBox.
+- A build with `-DRN_ICON_DEBUG` dumps the first passes of iconservicesagent into its own temporary folder (`confstr(_CS_DARWIN_USER_TEMP_DIR)`/`rnpass-<pid>`). The agent is sandboxed and cannot read `/Users/Shared` or write `/private/var/tmp`.
+
+Stale icon caches confound every test. Clear these, then kill the user's iconservicesagent and the Dock:
+- `/Library/Caches/com.apple.iconservices.store`
+- `com.apple.dock.iconcache`, `com.apple.iconservices` and `com.apple.iconservicesagent` in the user's `C/` folder under `/private/var/folders`
+
+Credits: darrenintr's Navi 33 tree (`RedNavi_navi33`, `perf/tahoe-rx7600-tested`) applies the descriptor swizzle at texture creation; reading it led to change 4, which is written from scratch here.
+
+Still open: the Dock and the Finder sidebars draw no translucent glass.
+
+## macOS 26 (Tahoe): Liquid Glass (2026-12-06)
+
+The glass of the Dock, the Finder sidebar, System Settings and the widgets is a blur pyramid that QuartzCore draws with `downsample_4_frag_lpf`, `variable_blur_downsample_frag_lpf` and `variable_blur_frag_lpf`, then composites with the `glass_background_*` shaders. Two things were missing, both verified on the desktop (RX 7800 XT):
+
+- **Render pass into a mipmap level.** Each pyramid level is drawn into level n of one mipmapped texture (`colorAttachments[0].level`), and the shader samples level n - 1 with an explicit LOD (its uniform holds the LOD and the texel size of that level). The plug-in ignored `level` and drew every level into level 0, so the level the next pass sampled stayed black: a dark rectangle in the Dock glass, hard-edged blocks in the sidebars and black squares in the widgets. The pass now targets a one-level view of the texture (`viewWithPixelFormat:swizzle:levels:`); `slice` and `depthPlane` are still ignored and logged.
+- **Render area.** Some chains draw into the top left corner of one texture with `renderTargetWidth/Height` smaller than the attachment and loadAction Clear. Metal clears only the render area; the plug-in cleared the whole image and erased what earlier passes left outside it. `rn_vk_target` carries the area: the Vulkan render area is limited to it, a partial clear goes through `vkCmdClearAttachments` over the area, and the scratch copy back covers only the area. A pass with no draws (`clear_targets`) still clears the whole image.
+
+`tools/render_area_test.m` checks a self-sampling chain with render areas (one or several command buffers, `SPLIT=1`).
+
+Diagnostic note: the plug-in's log is off in sandboxed apps (they cannot see `/Users/Shared/rednavi-log`); start them with `open -a <App> --env RN_DIAG=1` and read `sudo log show --predicate 'subsystem == "org.rednavi.metal"'`.
+
+Open: Photos crashes at launch (assert in `PXGMetalRenderer`) because a BC7 texture (pixel format 152) has no Vulkan format here and a fragment shader with a texture array argument (`resource kind TextureArray`) is not translated yet.

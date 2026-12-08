@@ -30,6 +30,8 @@ int rn_vk_buffer_is_vram(const rn_vk_buffer *b);   // made by rn_vk_buffer_creat
 rn_vk_buffer *rn_vk_buffer_create_vram(rn_vk *vk, size_t bytes);   // CPU-visible VRAM within a small per-process budget; NULL when it does not fit (take rn_vk_buffer_create)
 rn_vk_buffer *rn_vk_buffer_create_in(rn_vk *vk, rn_vk_buffer *parent, size_t offset, size_t bytes);   // bytes of parent's memory (a heap's buffer); NULL if offset is misaligned
 void *rn_vk_buffer_contents(rn_vk_buffer *b);
+uint64_t rn_vk_buffer_address(rn_vk *vk, rn_vk_buffer *b);       // the buffer's 64-bit GPU address; 0 without VK_KHR_buffer_device_address
+int rn_vk_has_buffer_addresses(rn_vk *vk);
 // A buffer in VRAM the CPU cannot map (Metal Private): contents is NULL, the memory starts zeroed. NULL when VRAM refuses it (the caller then takes host memory).
 rn_vk_buffer *rn_vk_buffer_create_device(rn_vk *vk, size_t bytes);
 int rn_vk_buffer_is_device(const rn_vk_buffer *b);
@@ -48,7 +50,7 @@ void rn_vk_buffer_destroy(rn_vk *vk, rn_vk_buffer *b);
 // This is the first version of Metal textures (docs/M6_METAL_ON_RADV.md): an IOSurface or any host memory cannot be imported by RADV yet (the kext has no userptr).
 typedef struct rn_vk_image rn_vk_image;
 typedef struct rn_vk_sampler rn_vk_sampler;
-enum { RN_VK_RGBA8 = 1, RN_VK_BGRA8, RN_VK_R8, RN_VK_RG8, RN_VK_R16F, RN_VK_RGBA16F, RN_VK_R32F, RN_VK_RG32F, RN_VK_RGBA32F, RN_VK_R32U, RN_VK_R32I, RN_VK_RGBA8U, RN_VK_RGBA8_SRGB, RN_VK_BGRA8_SRGB, RN_VK_RGB10A2, RN_VK_BGR10A2, RN_VK_RG16F, RN_VK_R16, RN_VK_RG16, RN_VK_RGBA16, RN_VK_A8, RN_VK_D16, RN_VK_D32, RN_VK_D32S8 };   // the last three are depth formats: rn_vk_depth only, never an rn_vk_image
+enum { RN_VK_RGBA8 = 1, RN_VK_BGRA8, RN_VK_R8, RN_VK_RG8, RN_VK_R16F, RN_VK_RGBA16F, RN_VK_R32F, RN_VK_RG32F, RN_VK_RGBA32F, RN_VK_R32U, RN_VK_R32I, RN_VK_RGBA8U, RN_VK_RGBA8_SRGB, RN_VK_BGRA8_SRGB, RN_VK_RGB10A2, RN_VK_BGR10A2, RN_VK_RG16F, RN_VK_R16, RN_VK_RG16, RN_VK_RGBA16, RN_VK_A8, RN_VK_D16, RN_VK_D32, RN_VK_D32S8, RN_VK_RG16U };   // D16, D32 and D32S8 are depth formats: rn_vk_depth only, never an rn_vk_image
 unsigned rn_vk_format_texel_bytes(int format);                      // 0: unknown format
 rn_vk_image *rn_vk_image_create(rn_vk *vk, int format, uint32_t width, uint32_t height);   // NULL: format not supported by the card or no memory
 rn_vk_image *rn_vk_image_create3d(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t depth);   // depth > 1: a 3D image (sampled only); staging is depth slices of width * height texels
@@ -66,11 +68,13 @@ void rn_vk_image_host_wrote(rn_vk_image *img);
 // memory and its host copy with `base`, which must outlive it; destroy it with rn_vk_image_destroy. NULL: sizes differ or the card cannot sample that format.
 rn_vk_image *rn_vk_image_view(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4]);
 rn_vk_image *rn_vk_image_view_levels(rn_vk *vk, rn_vk_image *base, int format, const unsigned swizzle[4], uint32_t first, uint32_t count);   // levels first .. first + count - 1; NULL outside the image
+int rn_vk_image_set_swizzle(rn_vk *vk, rn_vk_image *im, const unsigned swizzle[4]);   // a descriptor swizzle: sampling only, attachments keep the identity
 void rn_vk_image_destroy(rn_vk *vk, rn_vk_image *img);
 // Multisampling. rn_vk_sample_counts: the sample counts (VkSampleCountFlags: 1, 2, 4, 8 ...) a multisample image can have here (rendered into with colour and depth, and sampled).
 // A multisample image is a 2D render target and sampled texture (texture2d_ms) that the host never reads or writes: it starts at zero and reaches a plain image only through a resolve (rn_vk_target).
 uint32_t rn_vk_sample_counts(const rn_vk *vk);
 rn_vk_image *rn_vk_image_create_ms(rn_vk *vk, int format, uint32_t width, uint32_t height, uint32_t samples);   // NULL: count or format not supported (rn_vk_image_last_error)
+int rn_vk_image_rnfmt(const rn_vk_image *img);                     // the RN_VK_ format of an image (0: none), to make a render pipeline for the format a pass really draws into
 uint32_t rn_vk_image_samples(rn_vk_image *img);                    // 1 for a plain image
 
 // Sampler state as the translator reports it for a sampler written in the shader (RedNaviMTL/rn_air.h) and as MTLSamplerDescriptor has it.
@@ -92,6 +96,12 @@ void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s);
 #define RN_VK_MAX_BINDINGS 64
 enum { RN_VK_BUFFER = 0, RN_VK_SAMPLED_IMAGE = 1, RN_VK_STORAGE_IMAGE = 2, RN_VK_SAMPLER = 3, RN_VK_STATIC_SAMPLER = 4, RN_VK_INPUT_ATTACHMENT = 6 };    // the numbers of rn_air.h
 typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; } rn_vk_binding;   // sampler: for RN_VK_STATIC_SAMPLER
+// The global set 2 of sampled images and samplers that argument buffers index (a handle is a slot; 0 is the null handle). The slot of an image or a sampler is made the first time it is asked for
+// and lives as long as the object; 0 means the device cannot do it. rn_vk_bindless_use_image names an image the next dispatch of this thread reaches through an argument buffer, so that it is current
+// on the card.
+uint32_t rn_vk_bindless_image_slot(rn_vk *vk, rn_vk_image *im);
+uint32_t rn_vk_bindless_sampler_slot(rn_vk *vk, rn_vk_sampler *s);
+void rn_vk_bindless_use_image(rn_vk_image *im);
 rn_vk_compute *rn_vk_compute_create(rn_vk *vk, const uint32_t *spirv, size_t bytes, unsigned nbind, const rn_vk_binding *binds, unsigned push_bytes, int specialize_local_size);
 void rn_vk_compute_destroy(rn_vk *vk, rn_vk_compute *c);
 unsigned rn_vk_compute_binding_count(const rn_vk_compute *c);
@@ -147,14 +157,14 @@ typedef struct { rn_vk_depth *depth; int clear_depth; float depth_value; int cle
 // write, no stencil test (what Metal does when no depth stencil state is set).
 typedef struct { unsigned fail, pass, depth_fail, cmp; uint32_t read_mask, write_mask, ref; } rn_vk_stencil_face;
 typedef struct { int depth_test, depth_write; unsigned depth_cmp; int stencil_test; rn_vk_stencil_face front, back; } rn_vk_ds;
-typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; rn_vk_image *resolve; } rn_vk_target;   // clear: 1 clears to color first, else the contents are loaded; discard: the host copy is not updated afterwards (store action don't care); resolve: a plain image the multisample image is resolved into after the pass (NULL: none)
+typedef struct { rn_vk_image *image; int clear; float color[4]; int discard; rn_vk_image *resolve; uint32_t area_w, area_h; } rn_vk_target;   // clear: 1 clears to color first, else the contents are loaded; discard: the host copy is not updated afterwards (store action don't care); resolve: a plain image the multisample image is resolved into after the pass (NULL: none); area_w/area_h: the render area from the top left corner (MTLRenderPassDescriptor.renderTargetWidth/Height; 0: the whole image), which the clear and the draws stay inside
 typedef struct {
     rn_vk_render *pipe;
     const rn_vk_arg *vargs, *fargs;                    // one per binding of the vertex and fragment module
     int has_viewport; double viewport[6];              // x, y, width, height, znear, zfar (Metal's); default: the whole target
     int has_scissor; uint32_t scissor[4];              // x, y, width, height; default: the whole target
     uint32_t first_vertex, vertex_count, instance_count, first_instance;
-    const rn_vk_vbuf *vbufs;                           // 16 entries, by vertex buffer binding (used for the bindings the pipeline declares)
+    const rn_vk_vbuf *vbufs;                           // 31 entries, by vertex buffer binding (used for the bindings the pipeline declares)
     int has_blend_color; float blend_color[4];
     rn_vk_ds ds;                                       // used when the pipeline and the pass have a depth attachment
     rn_vk_buffer *index_buffer; uint64_t index_offset; int index32; int32_t base_vertex;   // indexed draw: vertex_count is the index count

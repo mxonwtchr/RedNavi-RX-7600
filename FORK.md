@@ -3,8 +3,9 @@
 This repository is a fork of [Helemen7/RedNavi](https://github.com/Helemen7/RedNavi) for the
 Navi 33 boards, the RX 7600 and the RX 7600 XT (both `1002:7480`), with macOS Tahoe (Darwin 25)
 as the target OS. The tree starts from the `RedNavi-dev` line of 2026-11-28, which is ahead of
-`RedNavi-main` on the M6 WindowServer/Metal work, and ports the newer Navi 33 evidence from
-`main`. Upstream is kept as the `upstream` remote.
+`RedNavi-main` on the M6 WindowServer/Metal work, ports the newer Navi 33 evidence from `main`,
+and merges upstream's `feat/metal3-metal4` branch (2026-12-06), which adds Metal 3/4 and the
+macOS 26 fixes on top of that base. Upstream is kept as the `upstream` remote.
 
 The fork does not claim a new level of support. It makes the Navi 33 profile carry the 16 GB
 board, makes the card's firmware and a Navi 33 build reproducible, and writes down what has and
@@ -25,6 +26,20 @@ Ported from `RedNavi-main`, which is ahead on Navi 33 evidence:
 - `docs/NAVI33_LADDER.md`: the 2026-11-22 status header and the issue #26 display-capture plan.
 - `docs/logs/navi33/dp1-kms-live-2026-12-02.md`: the read-only DP-1 KMS capture of an RX 7600.
 
+Merged from upstream's `feat/metal3-metal4` (2026-12-06), which continues the same
+`RedNavi-dev` tree:
+
+- Metal 3 argument buffers, residency sets, shared textures, Metal I/O, visible function tables,
+  indirect command buffers, and Metal 3 reporting to System Information and `system_profiler`.
+- macOS 26 (Tahoe) Liquid Glass and Dock rendering fixes: mipmap-level rendering, the render
+  area, pooled image memory, the bounded async flush and the SSE2 surface-row sync.
+- The branch's Navi 32 display/HDMI/power work and its accelerator bring-up changes. These are
+  part of the merged tree but do not add Navi 33 display support.
+
+The Metal 3/4 and macOS 26 results were recorded on the RX 7800 XT (Navi 32), not on a Navi 33
+board. They are in this fork because they are the current upstream Metal path for Tahoe, not
+because they have been verified on an RX 7600 or RX 7600 XT.
+
 ## What it does not change
 
 - **`write_ok` stays 0 on both Navi 33 boards.** Flipping it would run the whole Navi 32 start
@@ -33,10 +48,11 @@ Ported from `RedNavi-main`, which is ahead on Navi 33 evidence:
 - **No display replay for Navi 33.** The RX 7600 capture lights DIG front end 0 and the DCN is
   3.2.1; the Navi 32 replay table drives DIG4 and is not a substitute. Issue #26 tracks the
   capture a table would be made from.
-- **No Tahoe validation.** No code or test in this tree has run on Darwin 25. The accelerator
-  ABI in `docs/M6_ACCEL_ABI.md` was generated on macOS 15.7.3 (kernel 24.6.0) and its object
-  sizes probed on 15.8.2; `docs/NAVI33_RX7600XT.md` lists what has to be re-measured before any
-  Tahoe claim.
+- **No Navi 33 Tahoe validation.** The merged `feat/metal3-metal4` branch has run on macOS 26.7.3
+  (Tahoe, 25G342) with an RX 7800 XT (Navi 32), including the Dock and Liquid Glass fixes. No
+  Navi 33 board has run on Darwin 25. The accelerator ABI in `docs/M6_ACCEL_ABI.md` was generated
+  on macOS 15.7.3 (kernel 24.6.0) and its object sizes probed on 15.8.2;
+  `docs/NAVI33_RX7600XT.md` lists what has to be re-measured before any Navi 33 Tahoe claim.
 - **No firmware or generated headers in git.** `LICENSE.amdgpu` allows binary redistribution
   only and forbids reverse engineering; the repository redistributes neither the blobs nor the
   headers generated from them. `fw/` is ignored.
@@ -69,7 +85,9 @@ guide is `docs/NAVI33_RX7600XT.md`.
 "Verified" means recorded on the tester's hardware in `docs/NAVI33_LADDER.md` or the linked
 logs. The display stayed on the integrated GPU in every one of those runs; the card has never
 driven a monitor on macOS. The XT has not run RedNavi at all: its row is inferred from the RX
-7600, and its PSP TMR offset is not captured.
+7600, and its PSP TMR offset is not captured. The Metal 3/4 and macOS 26 work merged from
+`feat/metal3-metal4` was recorded on the RX 7800 XT, not on a Navi 33 board; the RX 7600 Metal
+result above is the earlier 14-test suite.
 
 ## Safety
 
