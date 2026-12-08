@@ -5589,7 +5589,7 @@ bool RedNaviProbe::start(IOService *provider) {
     ipBase(kRNHwIdMp1, &gpu.reg_offset[RN_MP1_HWIP][0][0]);
 
     // The card is looked up once in the ASIC table (RedNavi/asic.cpp) by the versions in its IP discovery table and its PCI device ID.
-    // Anything that is not in the table (the RX 7600, 1002:7480, for example) only gets the table and the VBIOS dumped: every register
+    // A device that is not in the table (an unknown Navi 33 board, for example) only gets the table and the VBIOS dumped: every register
     // number and firmware below belongs to the ASICs of the table, and nothing here has been checked on another die.
     trace("start: discovery");
     dumpDiscovery();
