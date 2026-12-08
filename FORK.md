@@ -19,6 +19,7 @@ has not run on the hardware.
 | Host test for the shared device ID and the two VRAM sizes | `tests/host/asic_test.cpp` |
 | Firmware fetch and header generation (linux-firmware, git-ignored) | `scripts/fetch_navi33_firmware.py` |
 | One-command Navi 33 build for macOS | `scripts/build_navi33.sh` |
+| Remote Navi 33 build with firmware and artifacts (GitHub Actions) | `.github/workflows/build-navi33.yml` |
 | Board guide: build, install, ladder, limits, Tahoe checklist | `docs/NAVI33_RX7600XT.md` |
 
 Ported from `RedNavi-main`, which is ahead on Navi 33 evidence:
@@ -71,6 +72,11 @@ The script fetches MacKernelSDK if needed, downloads the Navi 33 blobs from linu
 `RN_FW_DIR=fw/navi33 RN_FW_ASIC="Navi 33" RN_OUT_SUFFIX=-navi33`. Pass `--vbios-size BYTES` to
 also generate `dmub_fw.h` (display firmware), and `--debug` for a Debug build. The firmware step
 alone runs on any OS: `python3 scripts/fetch_navi33_firmware.py`.
+
+The same build runs on GitHub Actions: `.github/workflows/build-navi33.yml` (Actions >
+build-navi33 > Run workflow) fetches the firmware, runs the host tests, builds the Metal plug-in
+and uploads `RedNavi33-Release.tar.gz`. Set the `vbios_size` input to add `dmub_fw.h`; the
+artifact is tarred so the executable bit survives the download.
 
 The manual equivalent and the boot-args are in `docs/NAVI33_LADDER.md`; the board-specific
 guide is `docs/NAVI33_RX7600XT.md`.
