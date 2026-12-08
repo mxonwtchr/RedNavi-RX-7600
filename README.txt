@@ -1,0 +1,1 @@
+After we start writing, place all of your work in here. Make this a git repository. The end goal is for this folder to be a fork of RedNavi.

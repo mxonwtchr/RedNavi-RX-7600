@@ -1,0 +1,4372 @@
+// SPDX-License-Identifier: BSD-3-Clause
+// Copyright (c) 2026 Helemen7 and RedNavi contributors
+
+// RedNavi probe (milestone M1): read-only. Matches the RX 7800 XT (Navi 32, 1002:747E),
+// maps the register BAR, and logs what the GPU tells us about itself: PCI config, BAR sizes
+// and the IP discovery table (the authoritative list of IP block versions).
+//
+// Second stage: reads the PSP (MP0) and SMU (MP1) mailbox registers, using the base addresses
+// found in that table, to show what the VBIOS left running. Third stage: reads the MMHUB
+// framebuffer location registers, which give the VRAM address as the GPU itself sees it (needed
+// to hand buffers to the PSP bootloader). Results are logged and published as the
+// "ip-discovery", "mailbox-regs" and "mmhub-regs" properties (ioreg -rn RedNaviProbe -l -x).
+//
+// Fourth stage (opt-in, writes to the GPU): with the boot-arg rednavi_psp_load=1 and a build that
+// has RedNavi/psp_fw.h (see tools/gen_psp_fw_header.py), copies each PSP component (KDB, system
+// driver, ..., secure OS) into VRAM and hands it to the PSP bootloader, in the order and with the
+// handshake of psp_hw_start / psp_v13_0_bootloader_load_component in amdgpu. Stops at the first error.
+// Fifth stage (opt-in, rednavi_psp_ring=1): asks the running secure OS to create the kernel-mode
+// ring (psp_v13_0_ring_create). The sOS answering is the first proof that it accepts commands.
+// Sixth stage (opt-in, rednavi_psp_cmd=1): sends one harmless command through that ring, the
+// boot-config query (GFX_CMD_ID_BOOT_CFG, BOOTCFG_CMD_GET), and logs the response.
+// Seventh stage (opt-in, rednavi_psp_toc=1): sends GFX_CMD_ID_LOAD_TOC with the TOC component of the
+// PSP firmware file; the response carries the TMR size. amdgpu does not send SETUP_TMR on this PSP
+// (boot_time_tmr and autoload are both set for MP0 13.0.10, see docs/PSP_BRINGUP.md).
+//
+// Ninth stage (read-only, always on): reads the DMCUB control, boot-status and mailbox registers
+// (DCN 3.2, register offsets from dcn_3_2_0_offset.h, all at DMU base index 2) to see whether the
+// VBIOS left a display microcontroller running. Published as "dmcub-regs".
+//
+// Seventh-and-a-half stage (opt-in, rednavi_psp_tmr=1): GFX_CMD_ID_SETUP_TMR with the size LOAD_TOC
+// returned. For MP0 13.0.10 amdgpu sets boot_time_tmr = false, so it does send this (the Linux
+// reference dmesg on this card shows "reserve 0xa700000 from 0x83e0000000 for PSP TMR").
+//
+// Eleventh stage (read-only, always on): reads the DCN hot-plug-detect registers (HPDn_DC_HPD_INT_STATUS,
+// bit 1 = DC_HPD_SENSE, bit 4 = SENSE_DELAYED, and the raw pin levels in DC_GPIO_HPD_Y) to see which
+// connectors have a monitor. Published as "hpd-regs".
+//
+// Twelfth stage (opt-in, rednavi_edid=1, writes the DCN AUX engines): runs a native DPCD read (16 bytes at
+// 0x000) on each of the five AUX engines, as dce_aux.c does, to find the one wired to the monitor; on the
+// first engine that ACKs it then reads the EDID with I2C-over-AUX at address 0x50. Published as
+// "aux-probe" (per-engine status), "dpcd" and "edid" (tools/decode_edid.py).
+//
+// Thirteenth stage (opt-in, rednavi_dp_train=1, writes DCN and the sink): enables the DisplayPort transmitter
+// of path 0 through the VBIOS command table (via DMUB) and runs the DP link training (clock recovery with
+// TPS1, channel equalisation with TPS3 or TPS2) against the monitor over AUX4, the way link_dp_training.c does.
+// The result is the sink's own verdict: DPCD 0x202-0x204 (CR_DONE, CHANNEL_EQ_DONE, SYMBOL_LOCKED, align).
+// Published as "dp-train".
+//
+// Fifteenth stage (opt-in, rednavi_dcn_replay=N, writes the DCN pipe): replays the register state of a lit
+// pipe captured on Linux (RedNavi/dcn_replay.h, tools/gen_dcn_replay.py) in nine groups: pixel clock DTO,
+// OPTC clocks, OTG timing, OPP/FMT, MPC output, DIG/DP stream setup, OTG enable, test pattern, DP stream
+// enable. N limits how many groups are applied (1 to 9), so the pipe can be brought up step by step. Needs
+// the DP link trained first (rednavi_dp_train=1). Every group is logged and read back.
+//
+// Groups 10 to 14 of the replay add a plane: the probe writes a 1920x1080 XRGB8888 test image into VRAM
+// (kRNScanoutVramOff, linear, pitch 7680 as the Linux text console uses), then replays the DCHUBBUB
+// watermarks, DPP, MPC tree and HUBP configuration captured on Linux for that linear surface, points the
+// primary surface address at the image and finally switches the pattern generator off.
+//
+// Fourteenth stage (UNSAFE, rednavi_dcn_dump_unsafe=1): reading every DCN 3.2 register of the list from macOS
+// HANGS THE MACHINE (found on 2026-10-28; the console freezes with stale lines on screen). Kept only as a
+// record; use tools/linux_dcn_dump.py, which reads the same list safely on Linux. Reads every DCN 3.2 register of tools/dcn32_reglist.txt
+// (4366 registers) after everything else has run and publishes the values, in list order, as the "dcn-dump"
+// property. tools/linux_dcn_dump.py produces the same list on Linux, so the two states can be diffed.
+//
+// Tenth stage (opt-in, writes to the GPU, rednavi_dmub_load=1 and a build with RedNavi/dmub_fw.h):
+// stops the DMCUB the VBIOS left running, builds the DMUB memory block in VRAM, backdoor-loads the
+// DAL firmware and releases the reset, mirroring dmub_srv_hw_init and the dmub_dcn32_* hooks in amdgpu.
+// rednavi_dmub_cmd=1 then sends DMUB_CMD__QUERY_FEATURE_CAPS through inbox1 and reads the reply from
+// the command slot (the mailbox ring is a 8 KiB array of 64 byte commands in the DMUB block).
+// rednavi_dmub_psp=1 first hands the signed image to the PSP (GFX_CMD_ID_LOAD_IP_FW, type DMUB) and
+// skips the backdoor load, which is how amdgpu loads it when load_type is PSP.
+// rednavi_dmub_mode=1 programs VRAM offsets instead of MC addresses for the data windows.
+//
+// Eighth stage (read-only, always on): reads the VBIOS image from the PCI expansion ROM, which the
+// DMUB framebuffer window needs (amdgpu_dm_dmub.c copies adev->bios into DMUB_WINDOW_3_VBIOS).
+// Published as the "vbios" property (decode with tools/check_vbios.py). Enabling the ROM decode
+// bit in config space is the only write.
+//
+// Without that boot-arg nothing is written to the GPU except the MM_INDEX/MM_DATA window used to
+// read VRAM.
+
+#include <IOKit/IOLib.h>
+#include <IOKit/IOService.h>
+#include <IOKit/pci/IOPCIDevice.h>
+#include <pexpert/pexpert.h>
+#include "dcn_reglist.h"
+#include "dcn_replay.h"
+#include <IOKit/IODeviceTreeSupport.h>
+#include "edid.h"
+#include "mode_regs.h"
+#define RN_DIG(off) rn_dig_off((off), board ? board->dp.dig : 4)   // a DIG/DP back end register of the board's DIG instance (asic.h)
+#include "smu13.h"
+#include <IOKit/IODMACommand.h>
+#include <IOKit/IOInterruptEventSource.h>
+#include <IOKit/IOUserClient.h>
+#include <IOKit/IOTimerEventSource.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include "gfx11.h"
+#include "rn_uapi.h"
+#include "splash_1920x1080.h"
+#include "gc_regs.h"
+#include "asic.h"
+
+// The firmware headers are generated locally and belong to one die. The Makefile can point these at another directory (make RN_FW_DIR=<dir> RN_FW_ASIC="Navi 33") so a build for a
+// second die does not touch the headers of the first; start() refuses the write stages when the card's die is not the one the headers were made for.
+#ifndef RN_PSP_FW_H
+#define RN_PSP_FW_H "psp_fw.h"
+#define RN_SMU_FW_H "smu_fw.h"
+#define RN_GC_FW_H "gc_fw.h"
+#define RN_DMUB_FW_H "dmub_fw.h"
+#endif
+#ifndef RN_FW_ASIC
+#define RN_FW_ASIC "Navi 32"
+#endif
+#ifdef RN_HAVE_PSP_FW
+#include RN_PSP_FW_H
+#endif
+#ifdef RN_HAVE_SMU_FW
+#include RN_SMU_FW_H
+#endif
+#ifdef RN_HAVE_GC_FW
+#include RN_GC_FW_H
+#endif
+#ifdef RN_HAVE_DMUB_FW
+#include RN_DMUB_FW_H
+#endif
+extern const struct rn_asic kRNAsicNavi33;
+
+// Log a step and give the console time to print it, so a hang shows the last step reached on screen.
+#define RN_STEP(...) do { IOLog(__VA_ARGS__); IOSleep(40); } while (0)
+
+#define kRNRegBar          5          // MMIO registers (512 KB on Navi 3x)
+#define kRNVramBar         0          // VRAM aperture (size depends on Resizable BAR)
+
+// SOC15 MMIO window: byte offsets inside the register BAR (dword 0x0, 0x1, 0x6 in amdgpu).
+#define kRNMmIndex         0x00
+#define kRNMmData          0x04
+#define kRNMmIndexHi       0x18
+
+// Register byte offsets (dword index * 4) from amdgpu_discovery.c, "consistent across all the SOCs".
+#define kRNRccConfigMemsize   (0xde3 * 4)    // VRAM size in MB (mmRCC_CONFIG_MEMSIZE)
+#define kRNMp0C2pmsg33        (0x16061 * 4)  // bit 31 set once IFWI init is done (mmMP0_SMN_C2PMSG_33)
+
+// IP discovery sits DISCOVERY_TMR_OFFSET below the end of VRAM and is DISCOVERY_TMR_SIZE long
+// (amdgpu_discovery.h). BINARY_SIGNATURE is in include/discovery.h.
+#define kRNDiscoveryTmrOffset (64 * 1024)
+#define kRNDiscoveryTmrSize   (10 * 1024)
+#define kRNBinarySignature    0x28211407u
+#define kRNFallbackVramMB     (16u * 1024)  // RX 7800 XT, used if the memsize register reads 0 or all ones
+
+// Hardware IDs in the discovery table (soc15_hw_ip.h).
+#define kRNMp0C2pmsg35        0x063       // dword offsets from the MP0 base
+#define kRNMp0C2pmsg36        0x064
+#define kRNMp0C2pmsg58        0x07a
+#define kRNPspBlLoadSos       0x20000u    // PSP_BL__LOAD_SOSDRV
+#define kRNMp0C2pmsg81        0x091
+#define kRNPspBlReady         0x80000000u
+#define kRNVramMcBase         0x8000000000ull  // MMHUB FB_LOCATION_BASE 0x8000 << 24, read by probe stage 3
+#define kRNPspBufVramOffset   0x40000000ull    // 1 GB into VRAM, 1 MB aligned, well clear of the table at the end
+#define kRNPspRingVramOffset  0x40200000ull    // 4 KB ring, 2 MB into the staging area
+#define kRNPspCmdVramOffset   0x40210000ull    // 4 KB command/response buffer, 4 KB aligned
+#define kRNPspFenceVramOffset 0x40220000ull    // 4 KB fence buffer
+#define kRNMp0C2pmsg67        0x083
+#define kRNPspCmdSetupTmr     0x05u            // GFX_CMD_ID_SETUP_TMR
+#define kRNPspTmrVramOffset   0x02000000ull    // 32 MB into VRAM: inside the 256 MB CPU-visible BAR0
+#define kRNPspCmdLoadToc      0x20u            // GFX_CMD_ID_LOAD_TOC
+#define kRNPspCmdBootCfg      0x22u            // GFX_CMD_ID_BOOT_CFG
+#define kRNPspBootCfgGet      2u               // BOOTCFG_CMD_GET
+#define kRNPspRingSize        0x1000u
+#define kRNPspRingTypeKm      2u               // PSP_RING_TYPE__KM
+#define kRNMp0C2pmsg64        0x080
+#define kRNMp0C2pmsg69        0x085
+#define kRNMp0C2pmsg70        0x086
+#define kRNMp0C2pmsg71        0x087
+#define kRNPspMboxMask        0x8000FFFFu      // response flag plus status bits
+#define kRNCursorVramOff      0x0A200000ull    // the hardware cursor image: 64 KB right after the scanout surfaces (scanoutSurfaces() packs them below 0x0A200000), the CPU-visible pool starts behind it
+#define kRNCursorVramSize     0x10000ull
+#define kRNScanoutVramOff     0x08000000ull    // 128 MB into VRAM, inside the 256 MB macOS maps through BAR0: MC address 0x8008000000, the value in dcn_replay.h
+#define kRNPspBufSize         (1u << 20)
+#define kRNHwIdMp1            1
+#define kRNHwIdMmhub          34
+#define kRNHwIdDmu            271
+#define kRNDmubBlockVramOff   0x50000000ull    // 1.25 GB into VRAM
+#define kRNPspCmdLoadIpFw     0x06u            // GFX_CMD_ID_LOAD_IP_FW
+#define kRNPspFwTypeDmub      51u              // GFX_FW_TYPE_DMUB
+#define kRNPspFwTypeSmu       18u              // GFX_FW_TYPE_SMU
+#define kRNPspCmdAutoloadRlc  0x21u            // GFX_CMD_ID_AUTOLOAD_RLC
+#define kRNHwIdGc             11
+#define kRNDmubGpintStopFw    0x10020000u      // status 1, command DMUB_GPINT__STOP_FW (2)
+#define kRNDmubStopResponse   0xDEADDEADu
+#define kRNDmubCw0Base        0x60000000u
+#define kRNDmubCw1Base        0x61000000u
+#define kRNDmubCw3Base        0x63000000u
+#define kRNDmubCw4Base        0x64000000u
+#define kRNDmubCw5Base        0x65000000u
+#define kRNDmubCw6Base        0x66000000u
+#define kRNDmubRegion5Base    0xA0000000u
+#define kRNDmubRbSize         8192u
+#define kRNDmubTraceEntryOff  16u
+#define kRNHwIdMp0            255
+#define kRNHwIdOsssys         40
+#define kRNHwIdNbif           108
+
+// Mailbox registers: dword offsets from the IP base address, taken from mp_13_0_0_offset.h
+// (PSP, used by psp_v13_0.c) and smu_v13_0.c (SMU message, argument and response).
+struct RNMailboxReg {
+    const char *name;
+    uint16_t hwId;
+    uint32_t dword;
+    uint32_t baseIdx;   // which of the block's base addresses the offset is relative to
+};
+static const RNMailboxReg kRNMailboxRegs[] = {
+    {"MP0_C2PMSG_33", kRNHwIdMp0, 0x061},  // bit 31: IFWI init done
+    {"MP0_C2PMSG_35", kRNHwIdMp0, 0x063},  // bootloader command / status, bit 31: ready
+    {"MP0_C2PMSG_36", kRNHwIdMp0, 0x064},  // bootloader address
+    {"MP0_C2PMSG_64", kRNHwIdMp0, 0x080},  // ring command / response
+    {"MP0_C2PMSG_67", kRNHwIdMp0, 0x083},  // ring write pointer
+    {"MP0_C2PMSG_71", kRNHwIdMp0, 0x087},  // ring size
+    {"MP0_C2PMSG_81", kRNHwIdMp0, 0x091},  // sOS alive when not zero
+    {"MP1_C2PMSG_66", kRNHwIdMp1, 0x282},  // SMU message
+    {"MP1_C2PMSG_82", kRNHwIdMp1, 0x292},  // SMU argument
+    {"MP1_C2PMSG_90", kRNHwIdMp1, 0x29a},  // SMU response, 1 means OK
+};
+
+// MMHUB 3.0 registers (mmhub_3_0_0_offset.h). FB_BASE, FB_TOP and FB_OFFSET are 24-bit values in
+// units of 16 MB (mmhub_v3_0_get_fb_location and _get_mc_fb_offset shift them left by 24).
+static const RNMailboxReg kRNMmhubRegs[] = {
+    {"MMHUB_FB_LOCATION_BASE", kRNHwIdMmhub, 0x8ec},
+    {"MMHUB_FB_LOCATION_TOP",  kRNHwIdMmhub, 0x8ed},
+    {"MMHUB_FB_OFFSET",        kRNHwIdMmhub, 0x8d7},
+    {"MMHUB_AGP_BASE",         kRNHwIdMmhub, 0x8f0},
+    {"MMHUB_AGP_BOT",          kRNHwIdMmhub, 0x8ef},
+    {"MMHUB_AGP_TOP",          kRNHwIdMmhub, 0x8ee},
+};
+// MMHUB 3.0.2 (Navi 33, ip_discovery of the RX 7600): the same registers at an offset 0x80 lower than in 3.0.0/3.0.1 (Linux mmhub_3_0_2_offset.h: regMMMC_VM_FB_LOCATION_BASE 0x086c against 0x08ec). Read from the Linux headers, not yet run on a Navi 33: the first run read 0xffffffff with the 3.0.0 offsets.
+static const RNMailboxReg kRNMmhubRegs302[] = {
+    {"MMHUB_FB_LOCATION_BASE", kRNHwIdMmhub, 0x86c},
+    {"MMHUB_FB_LOCATION_TOP",  kRNHwIdMmhub, 0x86d},
+    {"MMHUB_FB_OFFSET",        kRNHwIdMmhub, 0x857},
+    {"MMHUB_AGP_BASE",         kRNHwIdMmhub, 0x870},
+    {"MMHUB_AGP_BOT",          kRNHwIdMmhub, 0x86f},
+    {"MMHUB_AGP_TOP",          kRNHwIdMmhub, 0x86e},
+};
+
+// DMCUB registers (dcn_3_2_0_offset.h), relative to base index 2 of the DMU block. DMCUB_SCRATCH0 is
+// the firmware boot status (dmub_fw_boot_status in dmub_cmd.h); DMCUB_CNTL.DMCUB_ENABLE is bit 0 in
+// the amdgpu field definitions and DMCUB_SEC_CNTL.DMCUB_SEC_RESET is the reset bit.
+static const RNMailboxReg kRNDmcubRegs[] = {
+    {"DMCUB_CNTL",         kRNHwIdDmu, 0x1f6, 2},
+    {"DMCUB_CNTL2",        kRNHwIdDmu, 0x200, 2},
+    {"DMCUB_SEC_CNTL",     kRNHwIdDmu, 0x1ce, 2},
+    {"DMCUB_SCRATCH0",     kRNHwIdDmu, 0x1e3, 2},
+    {"DMCUB_SCRATCH1",     kRNHwIdDmu, 0x1e4, 2},
+    {"DMCUB_SCRATCH2",     kRNHwIdDmu, 0x1e5, 2},
+    {"DMCUB_INBOX1_WPTR",  kRNHwIdDmu, 0x1d6, 2},
+    {"DMCUB_INBOX1_RPTR",  kRNHwIdDmu, 0x1d7, 2},
+    {"DMCUB_OUTBOX1_WPTR", kRNHwIdDmu, 0x1de, 2},
+    {"DMCUB_GPINT_DATAOUT", kRNHwIdDmu, 0x1f9, 2},
+    {"DMCUB_REGION3_CW0_OFFSET", kRNHwIdDmu, 0x1b5, 2},
+};
+
+static const RNMailboxReg kRNHpdRegs[] = {
+    {"HPD0_INT_STATUS", kRNHwIdDmu, 0x1f14, 2}, {"HPD0_CONTROL", kRNHwIdDmu, 0x1f16, 2},
+    {"HPD1_INT_STATUS", kRNHwIdDmu, 0x1f1c, 2}, {"HPD1_CONTROL", kRNHwIdDmu, 0x1f1e, 2},
+    {"HPD2_INT_STATUS", kRNHwIdDmu, 0x1f24, 2}, {"HPD2_CONTROL", kRNHwIdDmu, 0x1f26, 2},
+    {"HPD3_INT_STATUS", kRNHwIdDmu, 0x1f2c, 2}, {"HPD3_CONTROL", kRNHwIdDmu, 0x1f2e, 2},
+    {"HPD4_INT_STATUS", kRNHwIdDmu, 0x1f34, 2}, {"HPD4_CONTROL", kRNHwIdDmu, 0x1f36, 2},
+    {"DC_GPIO_HPD_MASK", kRNHwIdDmu, 0x28f4, 2}, {"DC_GPIO_HPD_A", kRNHwIdDmu, 0x28f5, 2},
+    {"DC_GPIO_HPD_EN", kRNHwIdDmu, 0x28f6, 2}, {"DC_GPIO_HPD_Y", kRNHwIdDmu, 0x28f7, 2},
+};
+
+static void rnPublish(IOService *svc, const char *property, const char *const *names, const uint32_t *vals, unsigned n) {
+    OSDictionary *out = OSDictionary::withCapacity(n);
+    if (!out) return;
+    for (unsigned i = 0; i < n; i++) {
+        OSNumber *num = OSNumber::withNumber(static_cast<uint64_t>(vals[i]), 64);
+        if (num) { out->setObject(names[i], num); num->release(); }
+    }
+    svc->setProperty(property, out);
+    out->release();
+}
+
+static uint64_t gMesBaseUsed = 0x0C400000;   // base of the MES working area of this boot (a VRAM offset, or the logical offset of the host buffer)
+static void rnPublishOne(OSDictionary *d, const char *key, uint64_t v) {
+    OSNumber *n = OSNumber::withNumber(v, 64);
+    if (n) { d->setObject(key, n); n->release(); }
+}
+
+class IOAccelRedNaviClient;
+
+class RedNaviProbe : public IOService {
+    OSDeclareDefaultStructors(RedNaviProbe)
+
+    IOPCIDevice *pci {nullptr};
+    IOMemoryMap *regs {nullptr};
+    IOBufferMemoryDescriptor *hostBuf {nullptr};   // system memory the GPU reaches through the GART (rednavi_gart_test)
+    IODMACommand *hostDma {nullptr};
+    uint64_t hostBus {0};                          // its bus address as the device must use it
+    uint32_t hostBusLen {0};
+    // Buffer objects: pages of host memory with an address in the GART window that is never reused (see docs/COMPAT.md on remapping).
+    // gpuVa: the buffer's address in the GART window (0 for a buffer that is not mapped there); bus: the bus address of each of its 4 KB pages, from which the user address spaces get their PTEs.
+    // A VRAM buffer has no md/dma/bus: vramOff is its offset in VRAM (physically contiguous, 4 KB aligned), dom is RN_BO_VRAM or RN_BO_VRAM_VISIBLE, and a visible one has vmd, the
+    // sub-range of the PCI aperture it occupies, which is what the caller maps. A slot is free when size is 0.
+    struct RNBo { IOBufferMemoryDescriptor *md; IODMACommand *dma; uint64_t gpuVa; uint32_t size; uint64_t *bus; bool gart; IOMemoryDescriptor *vmd; uint64_t vramOff; uint32_t dom; bool fixed; IOMemoryDescriptor *umd; };   // umd: a buffer over a caller's memory (RN_UC_BO_USERPTR), wired by prepare(); md is then null
+    // VRAM that no one else in the kext uses, handed out in 4 KB pages by first fit from a sorted list of free ranges that merge when they touch. A range allocator, not a buddy
+    // system: buffers come in any size up to 1 GB, a buddy system would round a 640 MB buffer up to 1 GB, and the list stays short because a buffer's neighbours are merged on free.
+    struct VramPool {
+        struct Seg { uint64_t first, pages; };
+        static constexpr uint32_t kMax = 256;
+        Seg seg[kMax];
+        uint32_t n {0};
+        uint64_t totalPages {0}, freePages {0};
+        void init(uint64_t base, uint64_t bytes) { n = 1; seg[0] = {base / 4096, bytes / 4096}; totalPages = freePages = bytes / 4096; }
+        void add(uint64_t base, uint64_t bytes) { if (n < kMax) { seg[n++] = {base / 4096, bytes / 4096}; totalPages += bytes / 4096; freePages += bytes / 4096; } }
+        bool alloc(uint64_t bytes, uint64_t *off) {
+            const uint64_t pages = bytes / 4096;
+            for (uint32_t i = 0; i < n; i++) {
+                if (seg[i].pages < pages) continue;
+                *off = seg[i].first * 4096;
+                seg[i].first += pages; seg[i].pages -= pages;
+                if (seg[i].pages == 0) { for (uint32_t k = i + 1; k < n; k++) seg[k - 1] = seg[k]; n--; }
+                freePages -= pages;
+                return true;
+            }
+            return false;
+        }
+        void release(uint64_t off, uint64_t bytes) {
+            const uint64_t first = off / 4096, pages = bytes / 4096;
+            uint32_t i = 0;
+            while (i < n && seg[i].first < first) i++;
+            const bool joinPrev = i > 0 && seg[i - 1].first + seg[i - 1].pages == first;
+            const bool joinNext = i < n && first + pages == seg[i].first;
+            if (joinPrev && joinNext) { seg[i - 1].pages += pages + seg[i].pages; for (uint32_t k = i + 1; k < n; k++) seg[k - 1] = seg[k]; n--; }
+            else if (joinPrev) seg[i - 1].pages += pages;
+            else if (joinNext) { seg[i].first = first; seg[i].pages += pages; }
+            else if (n < kMax) { for (uint32_t k = n; k > i; k--) seg[k] = seg[k - 1]; seg[i] = {first, pages}; n++; }
+            freePages += pages;                               // (a full list loses the range's address space, never its accounting)
+        }
+    };
+    VramPool devPool, visPool;
+    IODeviceMemory *bar0Mem {nullptr};                    // the PCI aperture of VRAM (BAR0), whose first visPool.. bytes the CPU reaches
+    int createVramBo(uint32_t size, bool visible);
+    bool fbReady {false};                          // the display surface exists (rednavi_fb=1)
+    int createScanoutBo(uint32_t surface);
+    uint32_t scanoutSurfaces() const;              // 1 to 3: how many surfaces of the current mode fit
+    uint64_t scanoutStride() const;
+    uint64_t scanoutOff(uint32_t surface) const { return kRNScanoutVramOff + static_cast<uint64_t>(surface) * scanoutStride(); }
+    uint32_t frontSurface {0};                     // the one the display was last told to scan out
+    int present(uint32_t surface, bool wait);      // HUBP0 page flip at the next vertical blank; 0 ok, 1 still pending, <0 error                         // an alias of the display surface (fixed VRAM offset, never given back)
+    static constexpr uint32_t kBoCap = 65536;             // buffers of the whole kext, the connections' and the kernel's
+    static constexpr uint32_t kBoMaxBytes = 1u << 30;     // one buffer
+    RNBo *bos {nullptr};
+    uint64_t boBytes {0};                                 // host memory wired for buffers now
+    uint64_t boBudget {2048ull << 20};                    // and the most it may be: wired memory is not swappable (boot-arg rednavi_bo_budget_mb)
+    uint32_t boCount {0};
+    uint32_t gartNextPage {16};                    // the first pages of the window are used by the boot-time tests
+    struct rn_gmc gmcLive {};
+    bool gfxQueueOk {false};                       // the graphics queue is mapped and passed its self test (rednavi_gfx_queue=1)
+    bool gpuLive {false};                          // the memory hub is on and the GART window is set up
+    // The user address spaces (rn_vm_*): VMIDs 1 to 7, 48 bits, a root directory (PDB2) and the directories and page tables below it made on demand,
+    // 4 KB pages of VRAM from a pool of kVmPoolPages per VMID starting at kVmTables.
+    static constexpr uint64_t kVmMin = 0x10000ull;         // virtual_address_offset of DEV_INFO on Linux 7.0 for this card
+    static constexpr uint64_t kVmEnd = 1ull << 48;           // the 48-bit space: the lower half 0 to 2^47 and the upper half, which a program sees sign-extended (0xffff800000000000 and up)
+    static constexpr uint64_t kVmTables = 0x60000000ull;   // VRAM, 1.5 GB in: outside the PCI aperture, so that the aperture's free space can hold CPU-visible buffers
+    static constexpr uint32_t kVmPoolPages = 8192;         // 32 MB per VMID: about 8000 tables (a table maps 2 MB), 16 GB of mapped buffers; 7 VMIDs take 224 MB of VRAM from kVmTables (the 4096 of before ran out at 31 buffers of 256 MB); the device-local pool starts above them
+    // Address spaces and VMIDs are different things, as in Linux (amdgpu_vmid.c): a connection owns an address space (a page table in VRAM, 1 to kVmSpaces) for as long as it is open, and
+    // the card has only seven user VMIDs. A VMID is bound to a space (rn_vm_bind) when the connection submits work and a VMID without work in flight is taken over by the next space
+    // that needs one: the page tables of all spaces come from one pool (kVmPoolTotal pages), each space remembers its pages so that they go back when it closes.
+    static constexpr uint32_t kVmSpaces = 1024;            // address spaces (open connections) at a time
+    static constexpr uint32_t kVmHw = 7;                   // the user VMIDs 1 to 7 (the MES owns the rest)
+    static constexpr uint32_t kVmPoolTotal = kVmHw * kVmPoolPages;
+    struct VmSpace { bool used; int vmid; uint64_t root; uint32_t *pages; uint32_t npages, cap; };   // vmid: the VMID it is bound to, 0 when it has none
+    struct VmSlot { int space; uint32_t pins; uint64_t lastUse; };                                      // what each VMID is bound to; pins: submits being made with it
+    VmSpace vmSpace[kVmSpaces + 1] {};
+    VmSlot vmSlot[kVmHw + 1] {};
+    uint64_t vmTick {0};
+    uint32_t vmPool[kVmPoolTotal / 32];              // bit set: pool page in use
+    uint32_t resetBefore[kVmSpaces + 1];              // resetQueue / resetGfxQueue, under queueLock
+    bool vmPtb(int space, uint64_t vaPage, bool create, uint64_t *ptbOff);
+    uint64_t vmPageAlloc(int space);                 // a zeroed pool page (VRAM offset) that belongs to the space, 0 when the pool is empty
+    const struct rn_asic *asic {nullptr};            // the card's row of the ASIC table (RedNavi/asic.cpp); NULL: read-only
+    const struct rn_asic_board *board {nullptr};
+    uint32_t vramMbytes {16384};                     // RCC_CONFIG_MEMSIZE (the INFO queries answer with it)
+    bool vmReady {false};
+    int vmAlloc();                                   // an address space with an empty root table, or -1 when kVmSpaces are open
+    void vmFree(int space);
+    int vmGrab(class IOAccelRedNaviClient *c, int space);   // a VMID bound to the space, held (pinned) until vmUnpin; -1 when all seven have work in flight
+    void vmUnpin(int vmid);
+    bool vmMap(int space, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages);   // copies the buffer's GART PTEs into the VMID's tables; false: the pool ran out (nothing stays mapped)
+    void vmUnmap(int space, uint64_t vaPage, uint32_t pages);
+    IOLock *queueLock {nullptr};                   // sequence numbers, submits and resets of the compute queue, in that order
+    uint32_t queueResets {0};
+    uint32_t gfxQueueResets {0};
+    uint32_t hangMs {8000};                        // a wait this long without the fence moving resets the queue (rednavi_hang_ms)
+    IOAccelRedNaviClient *vmClient[kVmSpaces + 1] {};     // the connection of each address space
+    int resetQueue(uint32_t info[4]);              // resets the compute queue and settles every connection's fence; with queueLock held by the caller
+    int resetGfxQueue(uint32_t info[4]);           // the same for the graphics queue
+    IOLock *boLock {nullptr};                      // the buffer table and the window allocator
+    int createHostBo(uint32_t size, bool writeCombine = false, bool gart = true, IOMemoryDescriptor *umd = nullptr);   // umd: the pages of a caller's memory instead of fresh ones
+    void destroyBo(int idx);                       // invalidates the PTEs, flushes, then releases the pages; the slot is reused, the GPU addresses never are
+    friend class IOAccelRedNaviClient;
+public:
+    IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
+private:
+    IOMemoryMap *doorbellKeep {nullptr};           // the doorbell BAR mapping, kept while the compute queue is in use
+    // rednavi_queue_watch=1: samples the compute queue every 250 ms for two minutes and records every change of its doorbell/control state.
+    IOTimerEventSource *watchTimer {nullptr};
+    uint32_t watchTick {0};
+    uint32_t watchPrev[5] {};
+    uint32_t watchEvents {0};
+    uint32_t watchLog[8][7] {};                    // tick, doorbell control, pq control, pq status, rptr, wptr, cp_stat
+    int watchBoA {-1}, watchBoB {-1};
+    uint32_t watchIbDwords {0};
+    uint64_t computeRingOff {0x0C020000};         // the ring of the queue that submissions go to (the mapped one after rn_kiq_map_compute)
+    uint32_t watchPciCmd {0xFFFFFFFFu};
+    bool keepAlive {false};                        // rednavi_keepalive=1: resubmit every tick to see whether idleness is what breaks the queue
+    uint32_t kaSent {0}, kaOk {0}, kaFirstFail {0}, kaDbctl {0};              // the buffers of the kernel buffer test, reused for timed resubmissions
+    uint32_t resubLog[3][7] {};
+    uint32_t resubCount {0};
+    void mqdSnapshot(const char *property);
+    void publishMes(const struct rn_mes_result &mr);
+    void watchStep();
+    IOInterruptEventSource *msiSrc {nullptr};      // the message-signalled interrupt of the GPU (rednavi_msi_test)
+    volatile uint32_t msiCount {0};
+    volatile uint32_t msiLastWptr {0};
+    static void msiHandler(OSObject *owner, IOInterruptEventSource *src, int count);
+    static int waitMsi(void *ctx, uint32_t timeoutMs);
+    OSData *disc {nullptr};   // copy of the IP discovery table
+    OSData *vbiosCopy {nullptr};   // VBIOS image read from the PCI ROM
+    bool dmubUp {false};           // our DMCUB is running and its mailbox is set up
+    uint32_t dmubDmu {0};          // DMU base index 2
+    uint64_t dmubMailbox {0};      // VRAM offset of the DMUB mailbox window (inbox1 ring)
+
+    uint32_t rd(uint32_t off) { return *reinterpret_cast<volatile uint32_t *>(regs->getVirtualAddress() + off); }
+    void wr(uint32_t off, uint32_t v) { *reinterpret_cast<volatile uint32_t *>(regs->getVirtualAddress() + off) = v; }
+
+    // Read one dword of VRAM through the index/data pair (works regardless of BAR0 size).
+    uint32_t vramRead(uint64_t pos) {
+        wr(kRNMmIndex, static_cast<uint32_t>(pos) | 0x80000000u);
+        wr(kRNMmIndexHi, static_cast<uint32_t>(pos >> 31));
+        uint32_t v = rd(kRNMmData);
+        return v;
+    }
+
+    void vramWrite(uint64_t pos, uint32_t v) {
+        wr(kRNMmIndex, static_cast<uint32_t>(pos) | 0x80000000u);
+        wr(kRNMmIndexHi, static_cast<uint32_t>(pos >> 31));
+        wr(kRNMmData, v);
+    }
+
+    void dumpPci();
+    void enableAtomicOps();
+    void dumpDiscovery();
+    void publishAsic();
+    void dumpVbios();
+    void loadDmcub();
+    void loadSmuFw();
+    void loadGcFw();
+    void sdmaTest();
+    struct rn_device gpu;          // register access in the amdgpu style, filled in start()
+    void gcStatus(OSDictionary *out, const char *prefix, uint32_t timeoutMs);
+    void probeAux();
+    bool dmubSend(const uint8_t *cmd, uint32_t len, uint32_t reply[16]);
+    void dpInit();
+    void dpTrain();
+    void dcnDump();
+    void dcnReplay();
+    void fillScanout();
+    void publishFramebuffer();
+    void smuProbe(const char *property, bool send);
+    void publishModes(const uint8_t *edid, size_t len);
+    rn_mode selMode {};            // the mode the pipe is programmed for (boot-arg rednavi_mode=WxH@R, else the EDID's preferred, else 1080p60)
+    uint32_t selRate {0x06};       // DisplayPort link rate code for that mode
+    uint32_t selPitch {1920};      // scanout pitch in pixels
+    void selectMode();
+    // Staged frames (RN_PRESENT_LEASE / RN_PRESENT_COMMIT): which display surface holds the finished frame of which IOSurface. modeLock guards them.
+    struct StagedFrame { uint32_t id; uint32_t committed; uint64_t stamp; };
+    StagedFrame staged[3] {};                      // index = display surface number; id 0 = free
+    uint64_t stagedClock {0};
+    uint32_t prevFront {0};                        // the surface the display scanned before frontSurface (a non-waiting flip may not have latched yet)
+    uint32_t showPending {0};                      // an IOSurface WindowServer showed before its frame was committed: the commit flips to it
+    uint32_t frontId {0};                          // the IOSurface whose frame is on the display (0: none known); a later commit for it is the rest of that frame
+    uint32_t stagedStats[6] {};
+    uint32_t stagedExpiries {0};                   // transactions in a row whose wait for the previous flip ran out
+    bool stagedQuarantine {false};                 // the display did not take a flip: staged frames are off until the plug-in reconnects, surface 0 is shown                    // transactions: flipped at once, frame still on the card, nothing leased; commits: flipped as pending, flipped as the rest of the shown frame; waits that ran out
+    void publishStagedStats();
+    int scannedSurface();                          // the surface the display engine reads now (its earliest address in use), -1 if unknown
+    bool flipLatched(uint32_t surface);            // the display engine has taken surface's address (no flip pending, earliest address in use is it)
+    IOReturn leaseStaged(uint32_t id, uint32_t *surface);
+    IOReturn commitStaged(uint32_t surface, uint32_t id);
+    IOReturn presentStaged(uint32_t id);
+    volatile uint32_t gpuDirect {0};   // 1 while the Metal plug-in puts the desktop into the scanout itself (RN_PRESENT_FRAME_DONE), cleared when its connection closes; the display pipe of RedNaviAccel2 reads it ("rednavi-gpu-frames")
+    IOReturn callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) APPLE_KEXT_OVERRIDE;
+    void applyMode(const rn_mode &m);
+    void quiescePipe();
+    void trace(const char *what);
+    void runLadder33(uint32_t rung);
+    bool programLive(const rn_mode &m);
+    IOReturn setModeLive(uint32_t index);
+    // Hardware cursor: the HUBP0 cursor plane and the DPP0 cursor input, fed by RedNaviFB through the platform functions "rednavi-cursor-image" and "rednavi-cursor-state". The image is
+    // 64x64 ARGB8888, pre-multiplied alpha, at kRNCursorVramOff. Register sequences are those of Linux's hubp32_cursor_set_attributes, dpp3_set_cursor_attributes and
+    // hubp1_cursor_set_position; not verified on hardware yet.
+    IOMemoryDescriptor *cursorMd {nullptr};
+    IOMemoryMap *cursorMap {nullptr};
+    bool cursorHave {false};                    // an image is loaded
+    bool cursorAttrsDone {false};               // the plane has its address, size and format (not before the pipe is up)
+    uint32_t cursorW {0}, cursorH {0};
+    int32_t curX {0}, curY {0};
+    bool curVisible {false};
+    uint32_t curImages {0}, curMoves {0};
+    IOReturn cursorImage(const uint32_t *argb, uint32_t w, uint32_t h);
+    IOReturn cursorState(int32_t x, int32_t y, bool visible);
+    void cursorProgram(bool attributes);        // modeLock held
+    void cursorPublish();
+    int selIndex {-1};             // index of selMode in edidInfo.modes, -1 when it is the built-in 1080p60
+    bool pipeReady {false};        // the pipe has been lit once, a live mode change is possible
+    bool liveSwitch {false};       // dcnReplay is running for a mode change: do not repaint the test image
+    IOLock *modeLock {nullptr};
+    rn_edid_info edidInfo {};      // parsed EDID of the connected monitor, valid when edidInfo.mode_count > 0
+    bool dpTx(uint8_t action, uint8_t modeOrLane, uint8_t lanes, uint32_t symclk10k);
+    bool dpcdWrite(uint32_t eng, uint32_t addr, const uint8_t *d, uint32_t n);
+    bool dpcdRead(uint32_t eng, uint32_t addr, uint8_t *d, uint32_t n);
+    bool auxTransfer(uint32_t eng, uint32_t action, uint32_t addr, uint8_t *data, uint32_t len, uint32_t *status, uint32_t *reply);
+    void dmcubSnapshot(const char *property);
+    bool ipBase(uint16_t hwId, uint32_t *base, uint32_t idx = 0);
+    bool loadComponent(uint32_t mp0, const char *name, uint32_t cmd, const uint8_t *data, uint32_t len, uint32_t version);
+    void loadPspChain();
+    bool createPspRing();
+    bool pspSubmit(uint32_t cmdId, const uint32_t *args, uint32_t nargs, uint32_t *resp, uint32_t nresp);
+    void sendPspBootCfgGet();
+    void sendPspLoadToc();
+    void sendPspSetupTmr();
+    uint32_t pspTmrSize {0};
+    uint32_t pspFence {0};
+    void dumpRegs(const RNMailboxReg *list, size_t count, const char *property);
+
+public:
+    bool start(IOService *provider) override;
+    void stop(IOService *provider) override;
+};
+
+OSDefineMetaClassAndStructors(RedNaviProbe, IOService)
+
+// PCIe AtomicOps from the GPU to host memory, as Linux's pci_enable_atomic_ops_to_root (amdgpu asks for 32- and 64-bit completion). A shader atomic on a buffer in host memory
+// leaves the GPU as a PCIe AtomicOp request; with the requester bit off (macOS never sets it) the request is dropped and the atomic does nothing: measured 2026-11-23 with
+// tools/atomic_test.m, every device atomic on host memory was lost, the same test passed with the buffers in VRAM. Every switch port on the way needs AtomicOp routing, an upstream
+// port must not block AtomicOp egress, and the root port must complete 32- and 64-bit AtomicOps. Only then is AtomicOp Requester Enable set, on the GPU function only. The
+// path and the outcome are published as "pcie-atomics".
+void RedNaviProbe::enableAtomicOps() {
+    char text[512]; size_t at = 0;
+    auto add = [&](const char *fmt, auto... a) { if (at < sizeof(text)) { const int k = snprintf(text + at, sizeof(text) - at, fmt, a...); if (k > 0) at += static_cast<size_t>(k); } };
+    UInt8 cap = 0;
+    if (!pci->findPCICapability(kIOPCIPCIExpressCapability, &cap) || !cap) { setProperty("pcie-atomics", "the GPU has no PCIe capability"); return; }
+    bool ok = false;
+    const char *why = "no root port found";
+    IORegistryEntry *e = pci;
+    for (int depth = 0; depth < 8 && e; depth++) {
+        IORegistryEntry *up = e->getParentEntry(gIOServicePlane);
+        IOPCIDevice *br = nullptr;
+        while (up && !(br = OSDynamicCast(IOPCIDevice, up))) up = up->getParentEntry(gIOServicePlane);
+        if (!br) break;
+        e = br;
+        UInt8 bc = 0;
+        if (!br->findPCICapability(kIOPCIPCIExpressCapability, &bc) || !bc) { why = "a bridge without a PCIe capability"; break; }
+        const uint32_t type = (br->configRead16(bc + 2) >> 4) & 0xF;
+        const uint32_t cap2 = br->configRead32(bc + 0x24);
+        const uint16_t ctl2 = br->configRead16(bc + 0x28);
+        add("%02x:%02x.%x type %u cap2 0x%x ctl2 0x%x; ", br->getBusNumber(), br->getDeviceNumber(), br->getFunctionNumber(), type, cap2, ctl2);
+        if (type == 5 || type == 6) {                              // switch upstream / downstream port
+            if (!(cap2 & (1u << 6))) { why = "a switch port without AtomicOp routing"; break; }
+            if (type == 5 && (ctl2 & (1u << 7))) { why = "an upstream port blocks AtomicOp egress"; break; }
+            continue;
+        }
+        if (type == 4) {                                           // root port
+            if ((cap2 & (3u << 7)) != (3u << 7)) why = "the root port does not complete 32- and 64-bit AtomicOps";
+            else ok = true;
+            break;
+        }
+        why = "an unexpected port type on the way to the root"; break;
+    }
+    uint16_t ctl2 = pci->configRead16(cap + 0x28);
+    if (ok) { pci->configWrite16(cap + 0x28, ctl2 | (1u << 6)); ctl2 = pci->configRead16(cap + 0x28); }
+    add("GPU ctl2 0x%x: %s", ctl2, ok ? ((ctl2 & (1u << 6)) ? "requester enabled" : "requester bit did not stick") : why);
+    setProperty("pcie-atomics", text);
+}
+
+void RedNaviProbe::dumpPci() {
+    uint32_t id = pci->configRead32(0x00);
+    uint32_t sub = pci->configRead32(0x2C);
+    uint8_t rev = pci->configRead8(0x08);
+    IOLog("RedNavi: PCI %04x:%04x subsys %04x:%04x rev %02x\n", id & 0xFFFF, id >> 16, sub & 0xFFFF, sub >> 16, rev);
+
+    for (uint8_t i = 0; i < 6; i++) {
+        IODeviceMemory *m = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + i * 4);
+        if (m) IOLog("RedNavi: BAR%u phys 0x%llx size 0x%llx\n", i, (uint64_t)m->getPhysicalAddress(), (uint64_t)m->getLength());
+    }
+}
+
+void RedNaviProbe::dumpDiscovery() {
+    // amdgpu waits up to 2 s for IFWI init before reading the table.
+    uint32_t msg = 0;
+    for (int i = 0; i < 2000; i++) {
+        msg = rd(kRNMp0C2pmsg33);
+        if (msg & 0x80000000u) break;
+        IOSleep(1);
+    }
+    IOLog("RedNavi: C2PMSG_33 = 0x%08x\n", msg);
+
+    uint32_t vramMB = rd(kRNRccConfigMemsize);
+    IOLog("RedNavi: RCC_CONFIG_MEMSIZE = 0x%08x\n", vramMB);
+    if (vramMB == 0 || vramMB == 0xFFFFFFFFu) {
+        vramMB = kRNFallbackVramMB;
+        IOLog("RedNavi: memsize register unusable, assuming %u MB\n", vramMB);
+    }
+    vramMbytes = vramMB;
+    // The accelerator (RedNaviAccel2) publishes the card's memory size from this; it is on the PCI device because that is the one object both kexts have.
+    if (pci) pci->setProperty("rednavi-vram-mb", static_cast<uint64_t>(vramMB), 32);
+
+    uint64_t base = ((uint64_t)vramMB << 20) - kRNDiscoveryTmrOffset;
+    uint32_t sig = vramRead(base);
+    IOLog("RedNavi: discovery base=0x%llx sig=0x%08x (expect 0x%08x)\n", base, sig, kRNBinarySignature);
+    if (sig != kRNBinarySignature) {
+        IOLog("RedNavi: IP discovery signature not found\n");
+        return;
+    }
+
+    // struct binary_header: u32 signature, u16 ver_major, u16 ver_minor, u16 checksum, u16 size, then table list.
+    uint32_t ver = vramRead(base + 4);
+    uint32_t csumSize = vramRead(base + 8);
+    uint32_t size = csumSize >> 16;
+    IOLog("RedNavi: IP discovery found: version %u.%u size %u bytes\n", ver & 0xFFFF, ver >> 16, size);
+    if (size == 0 || size > kRNDiscoveryTmrSize) size = kRNDiscoveryTmrSize;
+
+    // Copy the whole table. Read it back with: ioreg -rn RedNaviProbe -l -x | grep ip-discovery
+    OSData *blob = OSData::withCapacity(size);
+    if (!blob) return;
+    for (uint32_t off = 0; off < size; off += 4) {
+        uint32_t v = vramRead(base + off);
+        blob->appendBytes(&v, sizeof(v));
+    }
+    setProperty("ip-discovery", blob);
+
+    // Also log it as hex lines for tools/decode_discovery.py (IOSleep keeps the log buffer from overflowing).
+    const uint32_t *d = static_cast<const uint32_t *>(blob->getBytesNoCopy());
+    for (uint32_t off = 0; off + 16 <= size; off += 16) {
+        const uint32_t *l = d + off / 4;
+        IOLog("RedNavi: DISC %04x: %08x %08x %08x %08x\n", off, l[0], l[1], l[2], l[3]);
+        if ((off & 0xFF) == 0xF0) IOSleep(5);
+    }
+    disc = blob;
+}
+
+// Walk the discovery table (layout in include/discovery.h) and return the first base address of
+// instance 0 of the given hardware ID. Every read is bounds-checked against the copied table.
+bool RedNaviProbe::ipBase(uint16_t hwId, uint32_t *base, uint32_t idx) {
+    if (!disc) return false;
+    const uint8_t *b = static_cast<const uint8_t *>(disc->getBytesNoCopy());
+    uint32_t len = disc->getLength();
+    auto u16 = [&](uint32_t o) -> uint32_t { return o + 2 <= len ? static_cast<uint32_t>(b[o] | (b[o + 1] << 8)) : 0u; };
+    auto u32 = [&](uint32_t o) -> uint32_t { return o + 4 <= len ? u16(o) | (u16(o + 2) << 16) : 0; };
+
+    bool base64 = false;
+    uint32_t pos = rn_disc_find_ip(b, len, hwId, &base64);
+    if (!pos || idx >= b[pos + 3]) return false;
+    if (base64 && u32(pos + 8 + idx * 8 + 4) != 0) return false;   // above 4 GB, not a register offset we can use
+    *base = u32(pos + 8 + idx * (base64 ? 8 : 4));
+    return true;
+}
+
+// The "asic" property: which row of the ASIC table the card matched, and the IP versions the lookup read. A card that matched
+// no row still gets the versions, which is what a new row is written from (docs/ADDING_A_GPU.md).
+void RedNaviProbe::publishAsic() {
+    OSDictionary *out = OSDictionary::withCapacity(12);
+    if (!out) return;
+    auto str = [&](const char *key, const char *value) {
+        OSString *s = OSString::withCString(value);
+        if (s) { out->setObject(key, s); s->release(); }
+    };
+    static const struct { const char *key; uint16_t hwId; } kBlocks[] = {
+        {"gc", RN_HWID_GC}, {"dcn", RN_HWID_DMU}, {"mp0", RN_HWID_MP0}, {"mp1", RN_HWID_MP1}, {"sdma", RN_HWID_SDMA0},
+    };
+    for (const auto &blk : kBlocks) {
+        struct rn_ip_version v;
+        char text[16];
+        if (disc && rn_disc_ip_version(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength(), blk.hwId, &v))
+            snprintf(text, sizeof(text), "%u.%u.%u", v.major, v.minor, v.rev);
+        else
+            snprintf(text, sizeof(text), "not found");
+        str(blk.key, text);
+    }
+    str("name", asic ? asic->name : "not in the table");
+    if (asic) {
+        str("model", board->model);
+        str("write-stages", board->write_ok ? "yes" : "no (known from a Linux capture, constants of this board not in the kext)");
+        str("firmware", asic->firmware);
+        str("reg-headers", asic->reg_headers);
+        str("dev-info", asic->dev_info);
+        str("display-ref", asic->display_ref);
+    }
+    setProperty("asic", out);
+    out->release();
+}
+
+void RedNaviProbe::dumpRegs(const RNMailboxReg *list, size_t count, const char *property) {
+    OSDictionary *out = OSDictionary::withCapacity(16);
+    if (!out) return;
+    uint32_t regLen = static_cast<uint32_t>(regs->getLength());
+
+    for (size_t i = 0; i < count; i++) {
+        const RNMailboxReg &r = list[i];
+        uint32_t base = 0;
+        if (!ipBase(r.hwId, &base, r.baseIdx)) {
+            IOLog("RedNavi: %s: hardware ID %u base %u not in discovery table\n", r.name, r.hwId, r.baseIdx);
+            continue;
+        }
+        uint32_t off = (base + r.dword) * 4;
+        if (off + 4 > regLen) {
+            IOLog("RedNavi: %s: byte offset 0x%x outside the %u byte register BAR\n", r.name, off, regLen);
+            continue;
+        }
+        uint32_t v = rd(off);
+        IOLog("RedNavi: %s @0x%05x = 0x%08x\n", r.name, off, v);
+        OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(v), 64);
+        if (n) { out->setObject(r.name, n); n->release(); }
+    }
+    setProperty(property, out);
+    out->release();
+}
+
+// Copy one component into the VRAM staging buffer and run the bootloader handshake.
+// Read the legacy x86 image of the PCI expansion ROM (amdgpu_read_bios / amdgpu_read_platform_bios).
+void RedNaviProbe::dumpVbios() {
+    uint32_t romReg = pci->configRead32(0x30);
+    IODeviceMemory *rom = pci->getDeviceMemoryWithRegister(0x30);
+    IOLog("RedNavi: ROM BAR register = 0x%08x, device memory %s\n", romReg, rom ? "present" : "absent");
+    if (!rom) return;
+    IOLog("RedNavi: ROM phys 0x%llx size 0x%llx\n", (uint64_t)rom->getPhysicalAddress(), (uint64_t)rom->getLength());
+
+    pci->configWrite32(0x30, romReg | 1);                    // expansion ROM enable
+    IOMemoryMap *map = pci->mapDeviceMemoryWithRegister(0x30);
+    if (!map) { IOLog("RedNavi: could not map the expansion ROM\n"); pci->configWrite32(0x30, romReg); return; }
+
+    const volatile uint8_t *p = reinterpret_cast<const volatile uint8_t *>(map->getVirtualAddress());
+    uint32_t mapLen = static_cast<uint32_t>(map->getLength());
+    uint32_t sig = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8);
+    uint32_t size = static_cast<uint32_t>(p[2]) * 512;       // legacy image size in 512 byte units
+    IOLog("RedNavi: ROM signature 0x%04x (expect 0xaa55), first image %u bytes, mapping %u bytes\n", sig, size, mapLen);
+    if (sig == 0xAA55 && size && size <= mapLen && size <= (1u << 20)) {
+        OSData *blob = OSData::withCapacity(size);
+        if (blob) {
+            for (uint32_t i = 0; i < size; i++) { uint8_t b = p[i]; blob->appendBytes(&b, 1); }
+            setProperty("vbios", blob);
+            vbiosCopy = blob;
+            IOLog("RedNavi: VBIOS image of %u bytes published\n", size);
+        }
+    }
+    map->release();
+    pci->configWrite32(0x30, romReg);                        // leave the ROM decode as we found it
+}
+
+// One AUX transaction on engine `eng`, mirroring acquire_engine / submit_channel_request / read_channel_reply in dce_aux.c.
+// action is the command nibble already shifted left by 4 (DP read 0x90, I2C write+MOT 0x40, I2C read 0x10, I2C read+MOT 0x50).
+bool RedNaviProbe::auxTransfer(uint32_t eng, uint32_t action, uint32_t addr, uint8_t *data, uint32_t len, uint32_t *status, uint32_t *reply) {
+    uint32_t dmu = 0;
+    if (!ipBase(kRNHwIdDmu, &dmu, 2)) return false;
+    uint32_t base = dmu + 0x1f50 + eng * 0x1c;           // DP_AUXn_AUX_CONTROL
+    auto R = [&](uint32_t d) { return rd((base + d) * 4); };
+    auto W = [&](uint32_t d, uint32_t v) { wr((base + d) * 4, v); };
+    const uint32_t CONTROL = 0, SWCTL = 1, ARB = 2, INTC = 3, STAT = 4, DATA = 6;
+    bool isWrite = (action == 0x80) || (action == 0x00) || (action == 0x40);
+    *status = 0; *reply = 0xFF;
+
+    if (!(R(CONTROL) & 1)) W(CONTROL, R(CONTROL) | 1);                    // AUX_EN
+    W(ARB, R(ARB) | (1u << 16));                                           // AUX_SW_USE_AUX_REG_REQ
+    if (((R(ARB) >> 2) & 3) != 1) { *status = R(ARB); W(ARB, (R(ARB) & ~(1u << 16)) | (1u << 17)); return false; }   // SW_CAN_ACCESS_AUX
+
+    W(INTC, R(INTC) | (1u << 1));                                          // AUX_SW_DONE_ACK
+    for (int i = 0; i < 100 && (R(STAT) & 1); i++) IODelay(100);
+
+    uint32_t wr_bytes = (len ? 4 : 3) + (isWrite ? len : 0);
+    W(SWCTL, (R(SWCTL) & ~((0xFu << 4) | (0xFFFFu << 16))) | (0u << 4) | (wr_bytes << 16));
+    // AUX_SW_INDEX 0, AUX_SW_DATA_RW 0, autoincrement disabled for the first byte only
+    uint32_t v = (1u << 31) | ((action | ((addr >> 16) & 0xF)) << 8);
+    W(DATA, v);
+    v &= ~(1u << 31);
+    W(DATA, (v & 0xFFFF00FFu) | (((addr >> 8) & 0xFF) << 8));
+    W(DATA, (v & 0xFFFF00FFu) | ((addr & 0xFF) << 8));
+    if (len) W(DATA, (v & 0xFFFF00FFu) | (((len - 1) & 0xFF) << 8));
+    if (isWrite) for (uint32_t i = 0; i < len; i++) W(DATA, (v & 0xFFFF00FFu) | (static_cast<uint32_t>(data[i]) << 8));
+    W(SWCTL, R(SWCTL) | 1);                                                // AUX_SW_GO
+
+    uint32_t st = 0;
+    bool done = false;
+    for (int i = 0; i < 2000; i++) { st = R(STAT); if (st & 1) { done = true; break; } IODelay(100); }
+    *status = st;
+    bool ok = false;
+    uint32_t count = (st >> 24) & 0x1F;
+    const uint32_t bad = (1u << 7) | (7u << 4) | (1u << 9) | (1u << 14) | (1u << 20) | (1u << 22) | (1u << 23);   // timeouts, HPD disconnect, invalid reply bits
+    if (done && !(st & bad) && count) {
+        W(DATA, 0);                                                        // AUX_SW_INDEX = 0
+        W(DATA, 1u << 31);                                                 // AUX_SW_AUTOINCREMENT_DISABLE
+        W(DATA, (1u << 31) | 1u);                                          // AUX_SW_DATA_RW = 1
+        uint32_t first = (R(DATA) >> 8) & 0xFF;
+        *reply = first >> 4;
+        if (*reply == 0) {
+            uint32_t n = count - 1;
+            for (uint32_t i = 0; i < n && i < len; i++) data[i] = (R(DATA) >> 8) & 0xFF;
+            ok = true;
+        }
+    }
+    W(ARB, (R(ARB) & ~(1u << 16)) | (1u << 17));                           // release: DONE_USING_AUX_REG, clear USE request
+    return ok;
+}
+
+// Queue one 64-byte command in inbox1 and wait for the firmware to consume it (dmub_srv_cmd_queue / _execute).
+bool RedNaviProbe::dmubSend(const uint8_t *cmd, uint32_t len, uint32_t reply[16]) {
+    if (!dmubUp || len > 64) return false;
+    const uint32_t IN_WP = 0x1d6, IN_RP = 0x1d7;
+    uint32_t wp = rd((dmubDmu + IN_WP) * 4), slot = wp % kRNDmubRbSize;
+    uint64_t slotAddr = dmubMailbox + slot;
+    for (uint32_t i = 0; i < 64; i += 4) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < 4; k++) if (i + k < len) v |= static_cast<uint32_t>(cmd[i + k]) << (8 * k);
+        vramWrite(slotAddr + i, v);
+    }
+    uint32_t newWp = (wp + 64) % kRNDmubRbSize;
+    wr((dmubDmu + IN_WP) * 4, newWp);
+    uint32_t rp = 0;
+    for (int i = 0; i < 1000; i++) { rp = rd((dmubDmu + IN_RP) * 4); if (rp == newWp) break; IOSleep(1); }
+    for (uint32_t i = 0; i < 16; i++) reply[i] = vramRead(slotAddr + i * 4);
+    return rp == newWp;
+}
+
+// VBIOS command tables executed by the DMCUB (DMUB_CMD__VBIOS), the way dc/bios/command_table2.c does when
+// dc->debug.dmub_command_table is set. Here: DIG1_TRANSMITTER_CONTROL with action INIT for path 0
+// (DisplayPort, UNIPHY2 enum 1 = transmitter E = phy id 4, HPD pin 5).
+void RedNaviProbe::dpInit() {
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_dp_init", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: DP transmitter init not requested (boot-arg rednavi_dp_init=1)\n");
+        return;
+    }
+    if (!dmubUp) { IOLog("RedNavi: DP init: DMCUB not running\n"); return; }
+    if (!board) { IOLog("RedNavi: DP init: no board\n"); return; }
+    const struct rn_dp_path &dp = board->dp;
+    uint8_t cmd[64] = {};
+    // header: type DMUB_CMD__VBIOS (128), sub_type DIG1_TRANSMITTER_CONTROL (1), payload 16 bytes (<< 24)
+    cmd[0] = 128; cmd[1] = 1; cmd[3] = 16;
+    // struct dig_transmitter_control_parameters_v1_6 at offset 4
+    cmd[4 + 0] = dp.phy_id;          // phyid (the RX 7800 XT: 4, UNIPHY E)
+    cmd[4 + 1] = 7;       // ATOM_TRANSMITTER_ACTION_INIT
+    cmd[4 + 2] = 0;       // digmode: DP
+    cmd[4 + 3] = dp.lanes;           // lanenum
+    cmd[4 + 8] = dp.hpd_sel;         // hpdsel (the RX 7800 XT: pin id 5)
+    cmd[4 + 9] = 0;       // digfe_sel
+    cmd[4 + 10] = dp.connector_id;   // connector object id (19: DisplayPort)
+    uint32_t reply[16];
+    bool ok = dmubSend(cmd, 20, reply);
+    IOLog("RedNavi: DP transmitter INIT via DMUB: %s, slot %08x %08x %08x %08x %08x\n", ok ? "consumed" : "NOT consumed", reply[0], reply[1], reply[2], reply[3], reply[4]);
+    const char *n[3] = {"consumed", "slot0", "slot1"};
+    uint32_t v[3] = {ok, reply[0], reply[1]};
+    rnPublish(this, "dp-init", n, v, 3);
+}
+
+bool RedNaviProbe::dpcdWrite(uint32_t eng, uint32_t addr, const uint8_t *d, uint32_t n) {
+    uint8_t buf[16];
+    if (n > 16) return false;
+    memcpy(buf, d, n);
+    uint32_t st, rep;
+    return auxTransfer(eng, 0x80, addr, buf, n, &st, &rep);
+}
+
+bool RedNaviProbe::dpcdRead(uint32_t eng, uint32_t addr, uint8_t *d, uint32_t n) {
+    uint32_t st, rep;
+    return auxTransfer(eng, 0x90, addr, d, n, &st, &rep);
+}
+
+// DIG1_TRANSMITTER_CONTROL for the board's DisplayPort path (the RX 7800 XT: phy id 4, HPD 5, connector id 19) through the DMCUB.
+bool RedNaviProbe::dpTx(uint8_t action, uint8_t modeOrLane, uint8_t lanes, uint32_t symclk10k) {
+    if (!board) return false;
+    uint8_t cmd[64] = {};
+    cmd[0] = 128; cmd[1] = 1; cmd[3] = 16;
+    cmd[4 + 0] = board->dp.phy_id; cmd[4 + 1] = action; cmd[4 + 2] = modeOrLane; cmd[4 + 3] = lanes;
+    memcpy(cmd + 4 + 4, &symclk10k, 4);
+    cmd[4 + 8] = board->dp.hpd_sel; cmd[4 + 9] = 0; cmd[4 + 10] = board->dp.connector_id;
+    uint32_t reply[16];
+    return dmubSend(cmd, 20, reply);
+}
+
+void RedNaviProbe::dpTrain() {
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_dp_train", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: DP link training not requested (boot-arg rednavi_dp_train=1)\n");
+        return;
+    }
+    if (!dmubUp) { IOLog("RedNavi: DP training: DMCUB not running\n"); return; }
+    if (!board) { IOLog("RedNavi: DP training: no board\n"); return; }
+    // Link rate: RBR (0x06, 162000 kHz symbol clock) like Linux uses for 1080p60 8 bpc, which is also the state the replay table
+    // was captured in (DP_DTO0, VID_M/N); rednavi_dp_rate=0x14 selects HBR2 as before.
+    uint32_t rateArg = selRate;                                             // from the selected mode (RBR for 1080p60)
+    PE_parse_boot_argn("rednavi_dp_rate", &rateArg, sizeof(rateArg));
+    const uint32_t aux = board->dp.aux, lanes = board->dp.lanes, rateCode = rateArg, symclk10k = rateCode * 27000 / 10;
+    uint32_t dmu = dmubDmu;
+    // DP and DIG back end registers of the board's DIG instance (dcn_3_2_0_offset.h, base index 2; the literals are the DP4/DIG4 ones, rn_dig_off moves them)
+    const uint8_t dig = board->dp.dig;
+    const uint32_t DP_CONFIG = rn_dig_off(0x250b, dig), DP_LINK_CNTL = rn_dig_off(0x2508, dig), DP_DPHY_CNTL = rn_dig_off(0x2517, dig), DP_PATTERN_SEL = rn_dig_off(0x2518, dig), DP_SCRAM = rn_dig_off(0x251e, dig);
+    const uint32_t DIG_BE_CNTL = rn_dig_off(0x24b1, dig);
+    auto R = [&](uint32_t d) { return rd((dmu + d) * 4); };
+    auto W = [&](uint32_t d, uint32_t v) { wr((dmu + d) * 4, v); };
+    auto U = [&](uint32_t d, uint32_t mask, uint32_t v) { W(d, (R(d) & ~mask) | (v & mask)); };
+
+    uint8_t caps[16] = {};
+    if (!dpcdRead(aux, 0, caps, 16)) { IOLog("RedNavi: DP training: no DPCD\n"); return; }
+    bool tps3 = (caps[2] & 0x40) != 0 && rateCode >= 0x14, enhanced = (caps[2] & 0x80) != 0;
+
+    // Sink and source setup (dp_enable_link_phy, enc1_configure_encoder, dcn10_link_encoder_setup)
+    uint8_t d0 = 1;
+    dpcdWrite(aux, 0x600, &d0, 1);                                          // SET_POWER: D0
+    U(DIG_BE_CNTL, 0xFu << 16, 0);                                          // DIG_MODE = DP
+    U(DP_CONFIG, 3, lanes - 1);                                             // DP_UDI_LANES
+    U(DP_SCRAM, 1u << 4, 1u << 4);                                          // DPHY_SCRAMBLER_ADVANCE
+    uint8_t link[2] = {static_cast<uint8_t>(rateCode), static_cast<uint8_t>(lanes | (enhanced ? 0x80 : 0))};
+    dpcdWrite(aux, 0x100, link, 2);                                         // LINK_BW_SET, LANE_COUNT_SET
+    uint8_t ds = 0; dpcdWrite(aux, 0x107, &ds, 1);                          // no downspread
+    uint8_t enc = 1; dpcdWrite(aux, 0x108, &enc, 1);                        // 8b/10b
+    bool txOk = dpTx(1, 0, static_cast<uint8_t>(lanes), symclk10k);          // ATOM_TRANSMITTER_ACTION_ENABLE
+    IOLog("RedNavi: DP training: transmitter ENABLE %s, DIG4 BE_CNTL=0x%08x, link %02x %02x\n", txOk ? "consumed" : "NOT consumed", R(DIG_BE_CNTL), link[0], link[1]);
+
+    uint8_t vs[4] = {0, 0, 0, 0}, pe[4] = {0, 0, 0, 0};
+    uint8_t st[6] = {};
+    bool crOk = false, eqOk = false;
+    uint32_t crTries = 0, eqTries = 0;
+    auto laneSet = [&](uint32_t i) -> uint8_t { return static_cast<uint8_t>(vs[i] | (pe[i] << 3) | (vs[i] == 3 ? 4 : 0) | (pe[i] == 3 ? 0x20 : 0)); };
+    auto applyDrive = [&](void) {
+        for (uint32_t i = 0; i < lanes; i++) dpTx(11, laneSet(i), static_cast<uint8_t>(lanes), symclk10k);   // SETUP_VSEMPH
+    };
+    auto readStatus = [&]() { dpcdRead(aux, 0x202, st, 6); };
+    auto adjust = [&]() {
+        for (uint32_t i = 0; i < lanes; i++) {
+            uint8_t req = st[4 + i / 2];
+            uint8_t sh = (i & 1) ? 4 : 0;
+            vs[i] = (req >> sh) & 3;
+            pe[i] = (req >> (sh + 2)) & 3;
+            if (vs[i] + pe[i] > 3) pe[i] = 3 - vs[i];
+        }
+    };
+
+    // Clock recovery: TPS1
+    U(DP_PATTERN_SEL, 3, 0);
+    U(DP_LINK_CNTL, 1u << 4, 0);                                            // training not complete
+    U(DP_DPHY_CNTL, 1u << 16, 0);                                           // PHY bypass off: send the training pattern
+    for (crTries = 1; crTries <= 8 && !crOk; crTries++) {
+        applyDrive();
+        uint8_t tr[5] = {0x21, laneSet(0), laneSet(1), laneSet(2), laneSet(3)};   // TPS1, scrambling disabled, lane drive
+        dpcdWrite(aux, 0x102, tr, 5);
+        IOSleep(1);                                                         // TRAINING_AUX_RD_INTERVAL: 100 us minimum
+        readStatus();
+        crOk = (st[0] & 1) && (st[0] & 0x10) && (st[1] & 1) && (st[1] & 0x10);
+        if (!crOk) adjust();
+    }
+    if (crOk) {
+        // Channel equalisation: TPS3 when the sink has it (HBR2), else TPS2
+        U(DP_PATTERN_SEL, 3, tps3 ? 2 : 1);
+        uint8_t pat = tps3 ? 0x23 : 0x22;
+        for (eqTries = 1; eqTries <= 6 && !eqOk; eqTries++) {
+            applyDrive();
+            uint8_t tr[5] = {pat, laneSet(0), laneSet(1), laneSet(2), laneSet(3)};
+            dpcdWrite(aux, 0x102, tr, 5);
+            IOSleep(1);                                                     // 400 us default interval
+            readStatus();
+            bool cr = (st[0] & 1) && (st[0] & 0x10) && (st[1] & 1) && (st[1] & 0x10);
+            bool eq = (st[0] & 2) && (st[0] & 0x20) && (st[1] & 2) && (st[1] & 0x20);
+            bool sl = (st[0] & 4) && (st[0] & 0x40) && (st[1] & 4) && (st[1] & 0x40);
+            eqOk = cr && eq && sl && (st[2] & 1);
+            if (!eqOk) adjust();
+        }
+    }
+    uint8_t off = 0;
+    dpcdWrite(aux, 0x102, &off, 1);                                         // training pattern off
+    if (crOk && eqOk) U(DP_LINK_CNTL, 1u << 4, 1u << 4);                    // DP_LINK_TRAINING_COMPLETE
+    readStatus();
+    IOLog("RedNavi: DP training: CR %s after %u tries, EQ %s after %u tries; DPCD 202..207 = %02x %02x %02x %02x %02x %02x; drive vs %u%u%u%u pe %u%u%u%u\n",
+          crOk ? "done" : "FAILED", crTries, eqOk ? "done" : "FAILED", eqTries, st[0], st[1], st[2], st[3], st[4], st[5],
+          vs[0], vs[1], vs[2], vs[3], pe[0], pe[1], pe[2], pe[3]);
+    const char *n[9] = {"tx_ok", "cr_ok", "eq_ok", "cr_tries", "eq_tries", "status_202_203", "status_204_205", "adjust_206_207", "tps3"};
+    uint32_t v[9] = {txOk, crOk, eqOk, crTries, eqTries, static_cast<uint32_t>(st[0] | (st[1] << 8)), static_cast<uint32_t>(st[2] | (st[3] << 8)), static_cast<uint32_t>(st[4] | (st[5] << 8)), tps3};
+    rnPublish(this, "dp-train", n, v, 9);
+}
+
+// What the screen shows from the moment the pipe is up until WindowServer draws the desktop: the RedNavi splash (assets/splash_1920x1080.png) in modes it
+// exists for, or with boot-arg rednavi_testpattern=1 the colour test pattern below. A screen that stays on this image is the sign that the boot did not go on.
+//
+// The test pattern is a recognisable XRGB8888 image: red/green gradient, a checker in blue, a white frame and
+// eight colour bars along the bottom, so a wrong pitch, offset or format is obvious on screen.
+void RedNaviProbe::fillScanout() {
+    static const uint32_t bars[8] = {0xFFFFFF, 0xFFFF00, 0x00FFFF, 0x00FF00, 0xFF00FF, 0xFF0000, 0x0000FF, 0x000000};
+    const uint32_t W = selMode.hactive, H = selMode.vactive;
+    uint32_t testPattern = 0;
+    PE_parse_boot_argn("rednavi_testpattern", &testPattern, sizeof(testPattern));
+    if (testPattern != 1 && W == kSplash1920x1080Width && H == kSplash1920x1080Height) {
+        uint32_t x = 0, y = 0;
+        for (uint32_t r = 0; r < kSplash1920x1080Runs; r++) {
+            const uint32_t v = kSplash1920x1080Colour[r];
+            for (uint32_t n = kSplash1920x1080Length[r]; n; n--) {
+                vramWrite(kRNScanoutVramOff + (static_cast<uint64_t>(y) * selPitch + x) * 4, v);
+                if (++x == W) { x = 0; y++; if ((y & 63) == 0) IOSleep(1); }
+            }
+        }
+        return;
+    }
+    for (uint32_t y = 0; y < H; y++) {
+        for (uint32_t x = 0; x < W; x++) {
+            uint32_t v;
+            if (x < 8 || x + 8 >= W || y < 8 || y + 8 >= H) v = 0xFFFFFF;
+            else if (y >= H - H / 6) v = bars[(x * 8) / W];
+            else {
+                uint32_t r = (x * 255) / W, g = (y * 255) / H, b = (((x >> 4) + (y >> 4)) & 1) ? 200 : 60;
+                v = (r << 16) | (g << 8) | b;
+            }
+            vramWrite(kRNScanoutVramOff + (static_cast<uint64_t>(y) * selPitch + x) * 4, v);
+        }
+        if ((y & 63) == 0) IOSleep(1);
+    }
+}
+
+// Opt-in (rednavi_smu=1): first talk to the SMU through the compat layer. Only read-style messages: the
+// test message, the firmware version and the driver interface version. Published as "smu-info".
+void RedNaviProbe::smuProbe(const char *property, bool send) {
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_smu", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: SMU messages not requested (boot-arg rednavi_smu=1)\n");
+        return;
+    }
+    uint32_t mp1 = 0;
+    if (!ipBase(kRNHwIdMp1, &mp1)) { IOLog("RedNavi: SMU: no MP1 base\n"); return; }
+
+    struct rn_device dev;
+    struct rn_device *adev = &dev;       // the RREG32 macros expect a pointer called adev
+    rn_device_init(adev, "RedNavi SMU", reinterpret_cast<volatile void *>(regs->getVirtualAddress()), regs->getLength());
+    adev->reg_offset[RN_MP1_HWIP][0][0] = mp1;
+
+    OSDictionary *out = OSDictionary::withCapacity(12);
+    if (!out) return;
+    rnPublishOne(out, "mp1_base", mp1);
+    // MP1_FIRMWARE_FLAGS (SMN 0x3b10024: MP1_Public | smnMP1_FIRMWARE_FLAGS) through the NBIO RSMU index/data pair;
+    // bit 0 is INTERRUPTS_ENABLED, which smu_v13_0_check_fw_status wants set before messages are sent.
+    uint32_t nbif = 0;
+    if (ipBase(108, &nbif, 1)) {
+        wr((nbif + 0) * 4, 0x03b10024u);
+        rnPublishOne(out, "fw_flags", rd((nbif + 1) * 4));
+        rnPublishOne(out, "nbif_base1", nbif);
+    }
+    rnPublishOne(out, "c2pmsg_66_before", RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_66));
+    rnPublishOne(out, "c2pmsg_82_before", RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_82));
+    rnPublishOne(out, "c2pmsg_90_before", RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90));
+    // The whole MP1 mailbox block and the PSP state, to compare with docs/logs/linux-reference/smu_mailbox_normal.txt.
+    for (uint32_t n = 66; n <= 90; n++) {
+        char key[24];
+        snprintf(key, sizeof(key), "m1_%u", n);
+        rnPublishOne(out, key, rd((mp1 + 0x282 + (n - 66)) * 4));
+    }
+    uint32_t mp0 = 0;
+    if (ipBase(kRNHwIdMp0, &mp0)) {
+        rnPublishOne(out, "m0_33", rd((mp0 + 0x61) * 4));
+        rnPublishOne(out, "m0_35", rd((mp0 + 0x63) * 4));
+        rnPublishOne(out, "m0_81", rd((mp0 + 0x91) * 4));
+    }
+    static const struct { const char *name; uint32_t msg; uint32_t arg; } msgs[] = {
+        {"smu_version", PPSMC_MSG_GetSmuVersion, 0},
+        {"driver_if_version", PPSMC_MSG_GetDriverIfVersion, 0},
+        {"test", PPSMC_MSG_TestMessage, 0x12345678},
+    };
+    for (const auto &m : msgs) {
+        if (!send) break;                    // read-only call: only the registers above
+        uint32_t result = 0, resp = 0;
+        int rc = rn_smu13_send(adev, m.msg, m.arg, &result, &resp, 100000);
+        IOLog("RedNavi: SMU %s: rc %d, response 0x%x, argument 0x%08x\n", m.name, rc, resp, result);
+        char key[40];
+        snprintf(key, sizeof(key), "%s_rc", m.name);
+        rnPublishOne(out, key, static_cast<uint64_t>(static_cast<uint32_t>(rc)));
+        snprintf(key, sizeof(key), "%s_resp", m.name);
+        rnPublishOne(out, key, resp);
+        snprintf(key, sizeof(key), "%s_arg", m.name);
+        rnPublishOne(out, key, result);
+        if (rc == -ETIMEDOUT) WREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90, 1);   // diagnostic only: let the next message try
+    }
+    rnPublishOne(out, "c2pmsg_90_after", RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90));
+    // Experiment (boot-arg rednavi_smu_enable=1): Linux's smu_smc_hw_setup ends with EnableAllSmuFeatures; the RLC autoload may
+    // wait for it. Allowed mask first (smu_feature_set_allowed_mask), then the enable, then the features that are running.
+    uint32_t en = 0;
+    if (send && PE_parse_boot_argn("rednavi_smu_enable", &en, sizeof(en)) && en == 1) {
+        // smu_smc_hw_setup does these before it enables the features: tell the SMU where the driver and tool tables are (in VRAM, as
+        // in Linux), then run the DC BTC. The power firmware stopped answering messages a few seconds after the enable without them.
+        const uint64_t drvMc = kRNVramMcBase + 0x0C300000ull, toolMc = kRNVramMcBase + 0x0C320000ull;
+        for (uint32_t o = 0; o < 0x40000; o += 4) vramWrite(0x0C300000ull + o, 0);
+        struct { const char *name; uint32_t msg; uint32_t arg; } steps[] = {
+            {"drv_hi", PPSMC_MSG_SetDriverDramAddrHigh, static_cast<uint32_t>(drvMc >> 32)},
+            {"drv_lo", PPSMC_MSG_SetDriverDramAddrLow, static_cast<uint32_t>(drvMc)},
+            {"tool_hi", PPSMC_MSG_SetToolsDramAddrHigh, static_cast<uint32_t>(toolMc >> 32)},
+            {"tool_lo", PPSMC_MSG_SetToolsDramAddrLow, static_cast<uint32_t>(toolMc)},
+            {"run_btc", PPSMC_MSG_RunDcBtc, 0},
+            {"allow_hi", PPSMC_MSG_SetAllowedFeaturesMaskHigh, 0xFFFFFFFFu},
+            {"allow_lo", PPSMC_MSG_SetAllowedFeaturesMaskLow, 0xFFFFFFFFu},
+            {"enable_all", PPSMC_MSG_EnableAllSmuFeatures, 0},
+            {"running_lo", PPSMC_MSG_GetRunningSmuFeaturesLow, 0},
+            {"running_hi", PPSMC_MSG_GetRunningSmuFeaturesHigh, 0},
+            {"disallow_gfxoff", PPSMC_MSG_DisallowGfxOff, 0},
+        };
+        // SDMA0_VERSION reads 0x600 on a healthy card and 0 while the graphics block is power gated (GFXOFF); sample it around the
+        // messages to see when it goes dark. absolute dword 0x1295 (GC base 0x1260 + 0x35, as in the Linux reference in docs/logs).
+        const uint32_t sdmaVersion = 0x1295 * 4;
+        rnPublishOne(out, "sdma_version_before_enable", rd(sdmaVersion));
+        for (auto &st : steps) {
+            uint32_t result = 0, resp = 0;
+            int rc = rn_smu13_send(adev, st.msg, st.arg, &result, &resp, 3000000);   // RunDcBtc can take a while
+            IOLog("RedNavi: SMU %s: rc %d, response 0x%x, argument 0x%08x\n", st.name, rc, resp, result);
+            char key[40];
+            snprintf(key, sizeof(key), "%s_rc", st.name); rnPublishOne(out, key, static_cast<uint64_t>(static_cast<uint32_t>(rc)));
+            snprintf(key, sizeof(key), "%s_arg", st.name); rnPublishOne(out, key, result);
+            snprintf(key, sizeof(key), "%s_sdma_version", st.name); rnPublishOne(out, key, rd(sdmaVersion));
+            if (rc == -ETIMEDOUT) break;
+        }
+        // Opt-in (rednavi_gfxclk=<MHz>): pin the graphics clock (PPCLK_GFX 0) with soft min and max, what Linux's smu_v13_0_set_soft_freq_limited_range sends for the
+        // 'high' performance level. Without it the DPM state is left to the firmware: measured 2026-11-08, a compositor render pass of a few draws takes 3 to 5 ms on the card
+        // (an empty submit and wait takes 34 us), and the DPM table of this card has GFX levels of 500 and 2675 MHz.
+        uint32_t gfxclk = 0;
+        // The kernel keeps only the first 1024 characters of the boot-args and the desktop's are at that limit, so the value can also be a property of the kext's personality.
+        if (!PE_parse_boot_argn("rednavi_gfxclk", &gfxclk, sizeof(gfxclk))) { OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_gfxclk")); if (n) gfxclk = n->unsigned32BitValue(); }
+        if (gfxclk >= 500 && gfxclk <= 2800) {
+            uint32_t result = 0, resp = 0;
+            int rc1 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMaxByFreq, (0u << 16) | gfxclk, &result, &resp, 1000000);
+            int rc2 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMinByFreq, (0u << 16) | gfxclk, &result, &resp, 1000000);
+            IOLog("RedNavi: SMU gfxclk %u MHz: soft max rc %d, soft min rc %d, response 0x%x\n", gfxclk, rc1, rc2, resp);
+            rnPublishOne(out, "gfxclk_request_mhz", gfxclk);
+            rnPublishOne(out, "gfxclk_soft_max_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc1)));
+            rnPublishOne(out, "gfxclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc2)));
+        }
+        // Opt-in (rednavi_uclk=<MHz>): pin the memory clock (PPCLK_UCLK 2) the same way. The value is a level of the card's own DPM table (96 to 1218 MHz on the 7800 XT).
+        uint32_t uclk = 0;
+        if (!PE_parse_boot_argn("rednavi_uclk", &uclk, sizeof(uclk))) { OSNumber *n = OSDynamicCast(OSNumber, getProperty("rednavi_uclk")); if (n) uclk = n->unsigned32BitValue(); }
+        if (uclk >= 96 && uclk <= 1300) {
+            uint32_t result = 0, resp = 0;
+            int rc1 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMaxByFreq, (2u << 16) | uclk, &result, &resp, 1000000);
+            int rc2 = rn_smu13_send(adev, PPSMC_MSG_SetSoftMinByFreq, (2u << 16) | uclk, &result, &resp, 1000000);
+            IOLog("RedNavi: SMU uclk %u MHz: soft max rc %d, soft min rc %d, response 0x%x\n", uclk, rc1, rc2, resp);
+            rnPublishOne(out, "uclk_request_mhz", uclk);
+            rnPublishOne(out, "uclk_soft_max_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc1)));
+            rnPublishOne(out, "uclk_soft_min_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc2)));
+        }
+        // Opt-in (rednavi_smu_setup=1): the rest of what Linux's smu_smc_hw_setup/smu_hw_init/smu_late_init send after the features
+        // are on and that we did not: the combo pptable transfer, the DPM tables (level count and frequency of every clock), the power
+        // source. With SCPM the allowed mask is rejected by the firmware, as above, so Linux does not send it either.
+        uint32_t setup = 0;
+        if (PE_parse_boot_argn("rednavi_smu_setup", &setup, sizeof(setup)) && setup == 1) {
+            struct { const char *name; uint32_t msg; uint32_t arg; } tail[] = {
+                {"combo_pptable", PPSMC_MSG_TransferTableSmu2Dram, 1},   // TABLE_COMBO_PPTABLE, argument 0 in the upper half
+            };
+            for (auto &st : tail) {
+                uint32_t result = 0, resp = 0;
+                int rc = rn_smu13_send(adev, st.msg, st.arg, &result, &resp, 3000000);
+                char key[40];
+                snprintf(key, sizeof(key), "setup_%s_rc", st.name); rnPublishOne(out, key, static_cast<uint64_t>(static_cast<uint32_t>(rc)));
+                snprintf(key, sizeof(key), "setup_%s_arg", st.name); rnPublishOne(out, key, result);
+                if (rc == -ETIMEDOUT) break;
+            }
+            // PPCLK_e: GFX 0, SOC 1, UCLK 2, FCLK 3, DCLK_0 4, VCLK_0 5, DCFCLK 11. GetDpmFreqByIndex with level 0xff is the level count.
+            static const struct { const char *name; uint32_t id; } clks[] = {
+                {"soc", 1}, {"gfx", 0}, {"uclk", 2}, {"fclk", 3}, {"vclk", 5}, {"dclk", 4}, {"dcef", 11},
+            };
+            bool dead = false;
+            for (const auto &c : clks) {
+                if (dead) break;
+                uint32_t count = 0, resp = 0;
+                int rc = rn_smu13_send(adev, PPSMC_MSG_GetDpmFreqByIndex, (c.id << 16) | 0xff, &count, &resp, 1000000);
+                char key[40];
+                snprintf(key, sizeof(key), "setup_%s_count_rc", c.name); rnPublishOne(out, key, static_cast<uint64_t>(static_cast<uint32_t>(rc)));
+                snprintf(key, sizeof(key), "setup_%s_count", c.name); rnPublishOne(out, key, count);
+                if (rc == -ETIMEDOUT) { dead = true; break; }
+                if (rc || (count & 0x7fffffff) > 16) continue;
+                for (uint32_t lvl = 0; lvl < (count & 0x7fffffff); lvl++) {
+                    uint32_t mhz = 0;
+                    rc = rn_smu13_send(adev, PPSMC_MSG_GetDpmFreqByIndex, (c.id << 16) | lvl, &mhz, &resp, 1000000);
+                    snprintf(key, sizeof(key), "setup_%s_%u", c.name, lvl); rnPublishOne(out, key, rc ? 0xdead0000u | (rc & 0xffff) : (mhz & 0x7fffffff));
+                    if (rc == -ETIMEDOUT) { dead = true; break; }
+                }
+            }
+            if (!dead) {
+                uint32_t result = 0, resp = 0;
+                int rc = rn_smu13_send(adev, PPSMC_MSG_NotifyPowerSource, 0, &result, &resp, 1000000);   // POWER_SOURCE_AC
+                rnPublishOne(out, "setup_power_source_rc", static_cast<uint64_t>(static_cast<uint32_t>(rc)));
+            }
+            rnPublishOne(out, "setup_sdma_version", rd(sdmaVersion));
+        }
+        // When does the block go dark again? Only SDMA0_VERSION and the mailbox response are read, so nothing else can disturb it.
+        const uint32_t waits[] = {0, 100, 400};   // the block was still alive 7 s later; the SMU stops answering some seconds after that
+        for (uint32_t w : waits) {
+            IOSleep(w);
+            char key[40];
+            snprintf(key, sizeof(key), "tick_%u_sdma_version", w); rnPublishOne(out, key, rd(sdmaVersion));
+            snprintf(key, sizeof(key), "tick_%u_c2pmsg_90", w); rnPublishOne(out, key, RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90));
+        }
+        gcStatus(out, "after_enable_", 2000);
+    }
+    setProperty(property, out);
+    out->release();
+}
+
+// Opt-in (rednavi_fb=1): tell the RedNaviFB kext (a separate bundle, see RedNaviFB/kern_fb.cpp) where the lit
+// scanout surface is. It matches on rednavi-fb-ready, so that property has to be set last.
+void RedNaviProbe::publishFramebuffer() {
+    uint32_t arg = 0, replay = 0;
+    if (!PE_parse_boot_argn("rednavi_fb", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: framebuffer not requested (boot-arg rednavi_fb=1)\n");
+        return;
+    }
+    if (!PE_parse_boot_argn("rednavi_dcn_replay", &replay, sizeof(replay)) || replay < 14) {
+        IOLog("RedNavi: framebuffer needs rednavi_dcn_replay=14, skipping\n");
+        return;
+    }
+    IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+    if (!bar0) { IOLog("RedNavi: framebuffer: no BAR0\n"); return; }
+    uint64_t phys = static_cast<uint64_t>(bar0->getPhysicalAddress());
+    uint64_t len = static_cast<uint64_t>(bar0->getLength());
+    IOLog("RedNavi: framebuffer: BAR0 phys 0x%llx, %llu MB\n", phys, len >> 20);
+    uint64_t need = static_cast<uint64_t>(selPitch) * 4 * selMode.vactive;
+    if (kRNScanoutVramOff + need > len) { IOLog("RedNavi: framebuffer: mode does not fit in BAR0\n"); return; }
+    struct FbMode { uint32_t w, h, refresh, probeIndex; } list[RN_EDID_MAX_MODES];
+    unsigned nModes = 0;
+    for (unsigned i = 0; i < edidInfo.mode_count; i++) {                        // modes the link can carry and that fit the scanout area
+        const rn_mode &m = edidInfo.modes[i];
+        int rate = rn_min_dp_link_rate(&m, 4);
+        if (rate < 0 || rate > 0x14) continue;
+        if (kRNScanoutVramOff + static_cast<uint64_t>(rn_pitch_pixels(m.hactive)) * 4 * m.vactive > len) continue;
+        list[nModes++] = {m.hactive, m.vactive, m.refresh_hz, i};
+    }
+    if (nModes) {
+        OSData *d = OSData::withBytes(list, nModes * sizeof(FbMode));
+        if (d) { setProperty("fb-modes", d); d->release(); }
+    }
+    setProperty("fb-current-mode", static_cast<uint64_t>(selIndex < 0 ? 0 : selIndex), 32);
+    setProperty("fb-width", selMode.hactive, 32);
+    setProperty("fb-height", selMode.vactive, 32);
+    setProperty("fb-pitch", selPitch * 4, 32);
+    setProperty("fb-refresh", selMode.refresh_hz, 32);
+    { OSData *t = OSData::withBytes(&selMode, sizeof(selMode)); if (t) { setProperty("fb-timing", t); t->release(); } }   // struct rn_mode of the mode in use: the graphics control answers (command 0x921) read it
+    setProperty("fb-scanout-phys", phys + kRNScanoutVramOff, 64);
+    if (kRNCursorVramOff + kRNCursorVramSize <= len) {                          // the hardware cursor image, mapped write-combined
+        cursorMd = IODeviceMemory::withSubRange(bar0, kRNCursorVramOff, kRNCursorVramSize);
+        cursorMap = cursorMd ? cursorMd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        if (cursorMap) setProperty("cursor-hw", kOSBooleanTrue);
+        else IOLog("RedNavi: framebuffer: no mapping for the cursor image, the software cursor stays\n");
+    }
+    fbReady = true;
+    setProperty("rednavi-fb-ready", kOSBooleanTrue);
+}
+
+void RedNaviProbe::dcnReplay() {
+    uint32_t maxGroup = 0;
+    if (!PE_parse_boot_argn("rednavi_dcn_replay", &maxGroup, sizeof(maxGroup)) || maxGroup == 0) return;
+    if (maxGroup > 14) maxGroup = 14;
+    if (!board || !board->replay) { IOLog("RedNavi: replay: no register table for this board\n"); return; }
+    const RNReplayReg *const replay = board->replay;
+    const uint32_t replayCount = board->replay_count;
+    uint32_t base[4] = {};
+    for (uint32_t i = 0; i < 4; i++) if (!ipBase(kRNHwIdDmu, &base[i], i)) { IOLog("RedNavi: replay: no DMU base %u\n", i); return; }
+    uint32_t regLen = static_cast<uint32_t>(regs->getLength());
+    // State found before we touch anything (the VBIOS may have lit the pipe already), then quiesce it:
+    // DC assumes the display is disabled before it programs the timing.
+    {
+        const uint32_t pre[16][2] = {{2, 0x1b41}, {2, 0x1b2a}, {2, 0x1b2f}, {2, RN_DIG(0x250c)}, {2, RN_DIG(0x248b)}, {2, RN_DIG(0x24b1)}, {2, RN_DIG(0x24b2)}, {2, RN_DIG(0x2511)}, {2, RN_DIG(0x2512)}, {1, 0x81}, {1, 0x64}, {1, 0x99}, {1, 0xb6}, {2, 0x475}, {2, 0x476}, {2, 0x46f}};
+        const char *pn[16] = {"otg_control", "h_total", "v_total", "vid_stream_cntl", "fe_cntl", "be_cntl", "be_en", "vid_n", "vid_m", "dp_dto0_phase", "dentist_dispclk", "dppclk0_dto", "dppclk_dto_ctrl", "vm_fb_base", "vm_fb_top", "sdpif_cfg0"};
+        uint32_t pv[16];
+        for (int i = 0; i < 16; i++) pv[i] = rd((base[pre[i][0]] + pre[i][1]) * 4);
+        RN_STEP("RedNavi: replay before: OTG_CONTROL=0x%08x H_TOTAL=0x%x V_TOTAL=0x%x VID_STREAM=0x%08x FE=0x%08x BE=0x%08x BE_EN=0x%08x VID_N=0x%x VID_M=0x%x DTO0=0x%08x\n", pv[0], pv[1], pv[2], pv[3], pv[4], pv[5], pv[6], pv[7], pv[8], pv[9]);
+        rnPublish(this, "dcn-replay-pre", pn, pv, 16);
+        uint32_t vidReg = (base[2] + RN_DIG(0x250c)) * 4, otgReg = (base[2] + 0x1b41) * 4;
+        if (maxGroup >= 3) {
+            if (rd(vidReg) & 1) {                                           // stop the DP video stream first
+                wr(vidReg, rd(vidReg) & ~1u);
+                for (int i = 0; i < 100 && (rd(vidReg) & (1u << 16)); i++) IOSleep(1);
+                RN_STEP("RedNavi: replay: DP video stream stopped, VID_STREAM=0x%08x\n", rd(vidReg));
+            }
+            if (rd(otgReg) & 1) {                                           // optc1_disable_crtc
+                wr(otgReg, rd(otgReg) & ~1u);
+                for (int i = 0; i < 200 && (rd(otgReg) & (1u << 16)); i++) IOSleep(1);
+                RN_STEP("RedNavi: replay: OTG disabled, OTG_CONTROL=0x%08x\n", rd(otgReg));
+            }
+        }
+    }
+    static const char *const names[15] = {"", "clocks", "optc clocks", "otg timing", "opp", "mpc", "dig/dp stream", "otg enable", "test pattern", "dp stream enable", "hubbub", "dpp and clocks", "mpc tree", "hubp surface", "pattern off"};
+    uint32_t mismatches = 0;
+    OSDictionary *mm = OSDictionary::withCapacity(16);
+    const rn_mode_ctx modeCtx = {&selMode, selPitch, 4};
+    const rn_mode *baseMode = rn_base_mode();
+    const bool baseState = selMode.pclk_khz == baseMode->pclk_khz && selMode.hactive == baseMode->hactive &&
+                           selMode.vactive == baseMode->vactive && selMode.htotal == baseMode->htotal && selMode.vtotal == baseMode->vtotal;
+    // The value to write for a table entry: the captured one, or the one computed for the selected mode.
+    auto valueFor = [&](const RNReplayReg &r) {
+        uint32_t v = r.value;
+        if (!baseState) rn_mode_register(r.name, r.value, &modeCtx, &v);
+        return v;
+    };
+    if (!baseState && maxGroup >= 1) {                                       // DISPCLK high enough for the pixel clock?
+        uint32_t dentOff = (base[1] + 0x64) * 4, cur = rd(dentOff);
+        int changed = 0;
+        uint32_t nv = rn_dispclk_register(cur, &selMode, &changed);
+        if (changed) {
+            wr(dentOff, nv);
+            IOSleep(5);
+            RN_STEP("RedNavi: replay: DENTIST_DISPCLK_CNTL 0x%08x -> 0x%08x (read back 0x%08x) for %u kHz\n", cur, nv, rd(dentOff), selMode.pclk_khz);
+        } else {
+            RN_STEP("RedNavi: replay: DENTIST_DISPCLK_CNTL 0x%08x is enough for %u kHz\n", cur, selMode.pclk_khz);
+        }
+        setProperty("dentist-dispclk-cntl", static_cast<uint64_t>(rd(dentOff)), 32);
+    }
+    for (uint32_t g = 1; g <= maxGroup; g++) {
+        RN_STEP("RedNavi: replay group %u: %s\n", g, names[g]);
+        if (liveSwitch) { char t[40]; snprintf(t, sizeof(t), "live: replay group %u", g); trace(t); }
+        if (g == 13 && !liveSwitch) { RN_STEP("RedNavi: replay: writing the scanout image to VRAM\n"); fillScanout(); RN_STEP("RedNavi: replay: scanout image written\n"); }
+        for (uint32_t ri = 0; ri < replayCount; ri++) {
+            const RNReplayReg &r = replay[ri];
+            if (r.group != g) continue;
+            uint32_t off = (base[r.baseIdx] + r.dword) * 4;
+            if (off + 4 > regLen) { IOLog("RedNavi: replay: %s outside the BAR\n", r.name); continue; }
+            wr(off, valueFor(r));
+        }
+        if (g == 7) {                                                       // wait for the OTG to report enabled
+            uint32_t ctl = (base[2] + 0x1b41) * 4, ms = 0;
+            for (; ms < 200; ms++) { if (rd(ctl) & (1u << 16)) break; IOSleep(1); }
+            RN_STEP("RedNavi: replay: OTG_CONTROL = 0x%08x after %u ms\n", rd(ctl), ms);
+        }
+        for (uint32_t ri = 0; ri < replayCount; ri++) {
+            const RNReplayReg &r = replay[ri];                            // read back, ignoring status bits
+            if (r.group != g) continue;
+            uint32_t v = rd((base[r.baseIdx] + r.dword) * 4), want = valueFor(r);
+            if (v != want) {
+                mismatches++;
+                if (mismatches <= 24) IOLog("RedNavi: replay: %s wrote 0x%08x read 0x%08x\n", r.name, want, v);
+                if (mm && mismatches <= 16) {
+                    char txt[40];
+                    snprintf(txt, sizeof(txt), "wrote 0x%08x read 0x%08x", want, v);
+                    OSString *str = OSString::withCString(txt);
+                    if (str) { mm->setObject(r.name, str); str->release(); }
+                }
+            }
+        }
+        IOSleep(40);
+    }
+    // Second pass: a few registers (line buffer partitions) do not take a write made early in the sequence. Write the
+    // ones that read back wrong once more, now that the pipe runs.
+    uint32_t fixed = 0;
+    for (uint32_t ri = 0; ri < replayCount; ri++) {
+        const RNReplayReg &r = replay[ri];
+        if (r.group > maxGroup) continue;
+        uint32_t want = valueFor(r), off = (base[r.baseIdx] + r.dword) * 4;
+        if (off + 4 > regLen || rd(off) == want) continue;
+        wr(off, want);
+        if (rd(off) == want) { fixed++; IOLog("RedNavi: replay: %s took the second write\n", r.name); }
+    }
+    if (fixed) mismatches -= fixed < mismatches ? fixed : mismatches;
+    // Status after the replay: is the OTG counting, is the stream flowing?
+    uint32_t pos0 = rd((base[2] + 0x1b4a) * 4);
+    IOSleep(2);
+    uint32_t pos1 = rd((base[2] + 0x1b4a) * 4);
+    uint32_t otgCtl = rd((base[2] + 0x1b41) * 4), otgStatus = rd((base[2] + 0x1b49) * 4);
+    uint32_t vid = rd((base[2] + RN_DIG(0x250c)) * 4), dpg = rd((base[2] + 0x185b) * 4), link = rd((base[2] + RN_DIG(0x2508)) * 4);
+    uint32_t beEn = rd((base[2] + RN_DIG(0x24b2)) * 4), fe = rd((base[2] + RN_DIG(0x248b)) * 4);
+    IOLog("RedNavi: replay done: %u mismatches; OTG_CONTROL=0x%08x STATUS=0x%08x POS 0x%08x -> 0x%08x; DP_VID_STREAM_CNTL=0x%08x DPG_STATUS=0x%08x DP_LINK_CNTL=0x%08x BE_EN=0x%08x FE=0x%08x\n",
+          mismatches, otgCtl, otgStatus, pos0, pos1, vid, dpg, link, beEn, fe);
+    const char *n[12] = {"groups", "mismatches", "otg_control", "otg_status", "pos0", "pos1", "vid_stream_cntl", "dpg_status", "dp_link_cntl", "be_en", "fe_cntl", "otg_moving"};
+    uint32_t v[12] = {maxGroup, mismatches, otgCtl, otgStatus, pos0, pos1, vid, dpg, link, beEn, fe, pos0 != pos1};
+    rnPublish(this, "dcn-replay", n, v, 12);
+    if (maxGroup >= 13 && pos0 != pos1) pipeReady = true;
+    if (mm) { setProperty("dcn-replay-mismatch", mm); mm->release(); }
+}
+
+void RedNaviProbe::dcnDump() {
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_dcn_dump_unsafe", &arg, sizeof(arg)) || arg != 1) return;
+    uint32_t dmu = 0;
+    if (!ipBase(kRNHwIdDmu, &dmu, 2)) return;
+    uint32_t regLen = static_cast<uint32_t>(regs->getLength());
+    OSData *blob = OSData::withCapacity(kRNDcnRegCount * 4);
+    if (!blob) return;
+    // DCN 3.2.1 (Navi 33) does not define 17 registers of the list: they are not read there (the blob keeps its layout, the value stays 0xDEADBEEF).
+    const bool dcn321 = asic && asic->dcn.major == 3 && asic->dcn.minor == 2 && asic->dcn.rev == 1;
+    uint32_t nextAbsent = 0;
+    for (uint32_t i = 0; i < kRNDcnRegCount; i++) {
+        uint32_t off = (dmu + kRNDcnRegs[i]) * 4, v = 0xDEADBEEF;
+        bool skip = false;
+        if (dcn321 && nextAbsent < kRNDcnRegAbsent321Count && kRNDcnRegAbsent321[nextAbsent] == i) { skip = true; nextAbsent++; }
+        if (!skip && off + 4 <= regLen) v = rd(off);
+        blob->appendBytes(&v, 4);
+    }
+    setProperty("dcn-dump", blob);
+    blob->release();
+    IOLog("RedNavi: DCN dump of %u registers published\n", kRNDcnRegCount);
+}
+
+void RedNaviProbe::probeAux() {
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_edid", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: AUX/EDID read not requested (boot-arg rednavi_edid=1)\n");
+        return;
+    }
+    OSDictionary *out = OSDictionary::withCapacity(20);
+    if (!out) return;
+    int found = -1;
+    uint8_t dpcd[16] = {};
+    for (uint32_t eng = 0; eng < 5; eng++) {
+        uint8_t buf[16] = {};
+        uint32_t st = 0, rep = 0;
+        bool ok = auxTransfer(eng, 0x90, 0x000, buf, 16, &st, &rep);
+        IOLog("RedNavi: AUX%u DPCD read: %s, SW_STATUS=0x%08x, reply=0x%x, first bytes %02x %02x %02x %02x\n", eng, ok ? "ACK" : "no", st, rep, buf[0], buf[1], buf[2], buf[3]);
+        char name[24];
+        snprintf(name, sizeof(name), "aux%u_status", eng);
+        OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(st), 64);
+        if (n) { out->setObject(name, n); n->release(); }
+        snprintf(name, sizeof(name), "aux%u_reply", eng);
+        n = OSNumber::withNumber(static_cast<uint64_t>(rep), 64);
+        if (n) { out->setObject(name, n); n->release(); }
+        if (ok && found < 0) { found = static_cast<int>(eng); memcpy(dpcd, buf, 16); }
+    }
+    OSNumber *fn = OSNumber::withNumber(static_cast<uint64_t>(found < 0 ? 0xFF : found), 64);
+    if (fn) { out->setObject("engine", fn); fn->release(); }
+    setProperty("aux-probe", out);
+    out->release();
+    if (found < 0) { IOLog("RedNavi: no AUX engine answered\n"); return; }
+    OSData *d = OSData::withBytes(dpcd, 16);
+    if (d) { setProperty("dpcd", d); d->release(); }
+
+    // EDID: set the offset to 0 (I2C write with MOT), then read 16 byte chunks (MOT until the last one).
+    uint8_t edid[256] = {};
+    uint32_t total = 128, got = 0;
+    uint8_t zero = 0;
+    uint32_t st = 0, rep = 0;
+    if (!auxTransfer(static_cast<uint32_t>(found), 0x40, 0x50, &zero, 1, &st, &rep)) {
+        IOLog("RedNavi: EDID: offset write failed, SW_STATUS=0x%08x reply=0x%x\n", st, rep);
+        return;
+    }
+    while (got < total) {
+        bool last = got + 16 >= total;
+        if (!auxTransfer(static_cast<uint32_t>(found), last ? 0x10 : 0x50, 0x50, edid + got, 16, &st, &rep)) {
+            IOLog("RedNavi: EDID: read at %u failed, SW_STATUS=0x%08x reply=0x%x\n", got, st, rep);
+            break;
+        }
+        got += 16;
+        if (got == 128 && edid[126] && total == 128) total = 256;            // one extension block
+    }
+    IOLog("RedNavi: EDID: %u bytes read from AUX%d\n", got, found);
+    if (got) {
+        OSData *e = OSData::withBytes(edid, got);
+        if (e) { setProperty("edid", e); e->release(); }
+        publishModes(edid, got);
+    }
+}
+
+// Pick the mode to light: boot-arg rednavi_mode=WxH@R if the monitor lists it, else the preferred mode of the EDID, else the
+// 1080p60 the replay table was captured at. Modes the link cannot carry (above HBR2 x4) are skipped.
+void RedNaviProbe::selectMode() {
+    selMode = *rn_base_mode();
+    uint32_t w = 0, h = 0, r = 0;
+    char arg[32] = {};
+    if (PE_parse_boot_argn("rednavi_mode", arg, sizeof(arg))) {
+        const char *p = arg;
+        auto num = [&](uint32_t *out) { *out = 0; while (*p >= '0' && *p <= '9') *out = *out * 10 + static_cast<uint32_t>(*p++ - '0'); };
+        num(&w); if (*p == 'x') { p++; num(&h); } if (*p == '@') { p++; num(&r); }
+    }
+    const rn_mode *pick = nullptr;
+    for (unsigned i = 0; i < edidInfo.mode_count && !pick; i++) {
+        const rn_mode &m = edidInfo.modes[i];
+        int rate = rn_min_dp_link_rate(&m, 4);
+        if (rate < 0 || rate > 0x14) continue;
+        if (w) { if (m.hactive == w && m.vactive == h && (!r || m.refresh_hz == r)) pick = &m; }
+        else if (m.preferred) pick = &m;
+    }
+    if (w && !pick) IOLog("RedNavi: mode %ux%u@%u is not usable on this monitor, falling back\n", w, h, r);
+    if (!pick) {
+        for (unsigned i = 0; i < edidInfo.mode_count && !pick; i++) {            // preferred mode, then the first one the link carries
+            int rate = rn_min_dp_link_rate(&edidInfo.modes[i], 4);
+            if (rate >= 0 && rate <= 0x14 && (edidInfo.modes[i].preferred || !w)) pick = &edidInfo.modes[i];
+        }
+    }
+    if (pick) {
+        selIndex = static_cast<int>(pick - edidInfo.modes);
+        applyMode(*pick);
+    } else {
+        applyMode(*rn_base_mode());
+    }
+}
+
+// Make m the mode the pipe will be programmed for: link rate, pitch, and the properties describing it.
+void RedNaviProbe::applyMode(const rn_mode &m) {
+    selMode = m;
+    int rate = rn_min_dp_link_rate(&selMode, 4);
+    const rn_mode *base = rn_base_mode();
+    bool isBase = selMode.pclk_khz == base->pclk_khz && selMode.hactive == base->hactive && selMode.vactive == base->vactive && selMode.htotal == base->htotal;
+    selRate = isBase ? 0x06 : static_cast<uint32_t>(rate < 0x06 ? 0x06 : rate);    // the base state was captured at RBR
+    selPitch = rn_pitch_pixels(selMode.hactive);
+    frontSurface = 0;                                                         // the replay points the plane at surface 0
+    prevFront = 0; showPending = 0; for (auto &f : staged) f = {};
+    IOLog("RedNavi: mode %ux%u@%u pclk %u kHz, link rate 0x%02x, pitch %u pixels\n", selMode.hactive, selMode.vactive, selMode.refresh_hz, selMode.pclk_khz, selRate, selPitch);
+    uint32_t vals[6] = {selMode.hactive, selMode.vactive, selMode.refresh_hz, selMode.pclk_khz, selRate, selPitch};
+    const char *names[6] = {"width", "height", "refresh", "pclk_khz", "link_rate", "pitch_pixels"};
+    rnPublish(this, "selected-mode", names, vals, 6);
+}
+
+// Breadcrumbs for hangs during a live mode change: the last step reached is kept in the NVRAM variable rednavi-trace, which
+// survives a power cycle (read it with `nvram rednavi-trace` after the reboot). Only used on the live path.
+void RedNaviProbe::trace(const char *what) {
+    IORegistryEntry *opt = IORegistryEntry::fromPath("/options", gIODTPlane);
+    if (!opt) return;
+    OSString *str = OSString::withCString(what);
+    if (str) { opt->setProperty("rednavi-trace", str); str->release(); }
+    opt->release();
+}
+
+// Stop the DP video stream and the OTG so the link can be retrained and the timing reprogrammed (optc1_disable_crtc).
+void RedNaviProbe::quiescePipe() {
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return;
+    uint32_t vidReg = (b2 + RN_DIG(0x250c)) * 4, otgReg = (b2 + 0x1b41) * 4;
+    if (rd(vidReg) & 1) {
+        wr(vidReg, rd(vidReg) & ~1u);
+        for (int i = 0; i < 100 && (rd(vidReg) & (1u << 16)); i++) IOSleep(1);
+    }
+    if (rd(otgReg) & 1) {
+        wr(otgReg, rd(otgReg) & ~1u);
+        for (int i = 0; i < 200 && (rd(otgReg) & (1u << 16)); i++) IOSleep(1);
+    }
+    wr((b2 + RN_DIG(0x248b)) * 4, 0);                   // DIG4_DIG_FE_CNTL: the VBIOS state the replay starts from has the front end off
+    IOSleep(5);
+}
+
+// Reprogram the pipe for m on the running link and report whether the DP video stream came up (VID_STREAM_STATUS).
+bool RedNaviProbe::programLive(const rn_mode &m) {
+    char t[64];
+    snprintf(t, sizeof(t), "live %ux%u@%u: start", m.hactive, m.vactive, m.refresh_hz);
+    trace(t);
+    applyMode(m);
+    liveSwitch = true;
+    quiescePipe();
+    trace("live: pipe quiesced");
+    dpTrain();
+    trace("live: link trained");
+    dcnReplay();
+    trace("live: replay done");
+    liveSwitch = false;
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return false;
+    for (int i = 0; i < 100; i++) {
+        if (rd((b2 + RN_DIG(0x250c)) * 4) & (1u << 16)) return true;
+        IOSleep(2);
+    }
+    return false;
+}
+
+// Live mode change for RedNaviFB (platform function "rednavi-set-mode", argument: index into the EDID mode list).
+IOReturn RedNaviProbe::setModeLive(uint32_t index) {
+    if (!pipeReady || !modeLock) return kIOReturnNotReady;
+    if (index >= edidInfo.mode_count) return kIOReturnBadArgument;
+    const rn_mode m = edidInfo.modes[index];
+    int rate = rn_min_dp_link_rate(&m, 4);
+    if (rate < 0 || rate > 0x14) return kIOReturnUnsupportedMode;
+    IOLockLock(modeLock);
+    IOReturn rc = kIOReturnSuccess;
+    if (static_cast<int>(index) != selIndex) {
+        const int prevIndex = selIndex;
+        const rn_mode prevMode = selMode;
+        IOLog("RedNavi: live mode change to %ux%u@%u\n", m.hactive, m.vactive, m.refresh_hz);
+        selIndex = static_cast<int>(index);
+        bool ok = programLive(m);
+        if (!ok) {                                                      // the stream did not come up: go back to the working mode
+            IOLog("RedNavi: live mode change failed, restoring %ux%u@%u\n", prevMode.hactive, prevMode.vactive, prevMode.refresh_hz);
+            selIndex = prevIndex;
+            programLive(prevMode);
+            rc = kIOReturnIOError;
+        }
+        setProperty("fb-width", selMode.hactive, 32);
+        setProperty("fb-height", selMode.vactive, 32);
+        setProperty("fb-pitch", selPitch * 4, 32);
+        setProperty("fb-refresh", selMode.refresh_hz, 32);
+        { OSData *t = OSData::withBytes(&selMode, sizeof(selMode)); if (t) { setProperty("fb-timing", t); t->release(); } }
+        setProperty("fb-current-mode", static_cast<uint64_t>(selIndex < 0 ? 0 : selIndex), 32);
+        if (cursorHave) cursorProgram(true);                                // the pipe was reprogrammed: the cursor plane again, with the new clock ratio
+    }
+    IOLockUnlock(modeLock);
+    return rc;
+}
+
+// Registers of the cursor plane (HUBP0, base index 2 like the primary surface): CURSOR0_0_* 0x678.., HUBPREQ0_CURSOR_SETTINGS 0x65b; DPP0: CNVC_CUR0_CURSOR0_CONTROL 0xcf1.
+// attributes: also the image address, size, format and pitch (after a new image or a mode change); otherwise only the position and the enable bits.
+void RedNaviProbe::cursorProgram(bool attributes) {
+    uint32_t b2 = 0;
+    if (!cursorMap || !pipeReady || !ipBase(kRNHwIdDmu, &b2, 2)) return;
+    const uint32_t ctlOff = (b2 + 0x678) * 4, cnvcOff = (b2 + 0xcf1) * 4;
+    if (attributes) {
+        const uint64_t mc = kRNVramMcBase + kRNCursorVramOff;
+        wr((b2 + 0x67a) * 4, static_cast<uint32_t>(mc >> 32));
+        wr((b2 + 0x679) * 4, static_cast<uint32_t>(mc));
+        wr((b2 + 0x67b) * 4, (64u << 16) | 64u);                                                 // CURSOR_SIZE: width 31:16, height 15:0 (the image is padded to 64x64)
+        uint32_t ctl = rd(ctlOff) & ~(0x00000700u | 0x00030000u | 0x1F000000u);
+        ctl |= (2u << 8)                                                                          // CURSOR_MODE: color, pre-multiplied alpha
+             | (0u << 16)                                                                         // CURSOR_PITCH: 64 pixels
+             | (3u << 24);                                                                        // CURSOR_LINES_PER_CHUNK: 8 (CURSOR_LINE_PER_CHUNK_8, 33 to 64 pixels wide)
+        wr(ctlOff, ctl);
+        wr((b2 + 0x65b) * 4, 0x00000300u);                                                       // HUBPREQ0_CURSOR_SETTINGS: DST_Y_OFFSET 0, CHUNK_HDL_ADJUST 3
+        uint32_t cn = rd(cnvcOff) & ~(0x00000070u | 0x00000002u | 0x00000008u);                  // CUR0_MODE, CUR0_EXPANSION_MODE 0, CUR0_ROM_EN 0
+        wr(cnvcOff, cn | (2u << 4));
+        cursorAttrsDone = true;
+    }
+    // As amdgpu_dm and hubp1_cursor_set_position do: the position is not negative, a cursor partly off the left or top edge moves its hot spot instead.
+    const int32_t w = static_cast<int32_t>(cursorW), h = static_cast<int32_t>(cursorH);
+    bool en = curVisible && cursorHave;
+    if (curX >= static_cast<int32_t>(selMode.hactive) || curX + w <= 0 || curY >= static_cast<int32_t>(selMode.vactive) || curY + h <= 0) en = false;
+    const uint32_t posX = curX < 0 ? 0u : static_cast<uint32_t>(curX), posY = curY < 0 ? 0u : static_cast<uint32_t>(curY);
+    const uint32_t hotX = curX < 0 ? static_cast<uint32_t>(-curX) : 0u, hotY = curY < 0 ? static_cast<uint32_t>(-curY) : 0u;
+    // CURSOR_DST_X_OFFSET: the visible x scaled from pixel clocks to DCHUB reference clocks (50 MHz: HUBPREQ0_REF_FREQ_TO_PIX_FREQ of the 1080p60 capture is 50000/148500 in 0.19 fixed point).
+    const uint32_t dstX = selMode.pclk_khz ? static_cast<uint32_t>(static_cast<uint64_t>(posX) * 50000u / selMode.pclk_khz) : 0u;
+    if (en) {
+        wr((b2 + 0x67c) * 4, (posX << 16) | posY);
+        wr((b2 + 0x67d) * 4, (hotX << 16) | hotY);
+        wr((b2 + 0x67f) * 4, dstX);
+    }
+    wr(ctlOff, (rd(ctlOff) & ~1u) | (en ? 1u : 0u));
+    wr(cnvcOff, (rd(cnvcOff) & ~1u) | (en ? 1u : 0u));
+}
+
+void RedNaviProbe::cursorPublish() {
+    uint32_t b2 = 0;
+    if (!ipBase(kRNHwIdDmu, &b2, 2)) return;
+    const char *names[] = {"images", "moves", "x", "y", "visible", "width", "height", "hubp_cursor_control", "hubp_cursor_addr", "hubp_cursor_addr_hi", "hubp_cursor_pos", "dpp_cursor_control", "settings"};
+    const uint32_t vals[] = {curImages, curMoves, static_cast<uint32_t>(curX), static_cast<uint32_t>(curY), curVisible, cursorW, cursorH,
+                             rd((b2 + 0x678) * 4), rd((b2 + 0x679) * 4), rd((b2 + 0x67a) * 4), rd((b2 + 0x67c) * 4), rd((b2 + 0xcf1) * 4), rd((b2 + 0x65b) * 4)};
+    rnPublish(this, "cursor-diag", names, vals, sizeof(vals) / sizeof(vals[0]));
+}
+
+// A new cursor image: argb holds w x h pixels with a pitch of 64 (RedNaviFB converts into that layout), copied into the cursor surface, then the plane is told about it.
+IOReturn RedNaviProbe::cursorImage(const uint32_t *argb, uint32_t w, uint32_t h) {
+    if (!cursorMap || !modeLock) return kIOReturnNotReady;
+    if (!argb || w == 0 || h == 0 || w > 64 || h > 64) return kIOReturnBadArgument;
+    IOLockLock(modeLock);
+    volatile uint32_t *dst = reinterpret_cast<volatile uint32_t *>(cursorMap->getVirtualAddress());
+    const bool wasOn = curVisible && cursorHave;
+    if (wasOn) { curVisible = false; cursorProgram(false); curVisible = true; }               // hide while the image changes
+    for (uint32_t i = 0; i < 64 * 64; i++) dst[i] = argb[i];
+    __asm__ volatile("sfence" ::: "memory");
+    cursorW = w; cursorH = h; cursorHave = true;
+    curImages++;
+    cursorProgram(true);
+    if (curImages <= 4 || (curImages & 63) == 0) cursorPublish();
+    IOLockUnlock(modeLock);
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::cursorState(int32_t x, int32_t y, bool visible) {
+    if (!cursorMap || !modeLock) return kIOReturnNotReady;
+    IOLockLock(modeLock);
+    curX = x; curY = y; curVisible = visible;
+    curMoves++;
+    cursorProgram(!cursorAttrsDone && cursorHave);
+    if (curMoves == 1 || (curMoves & 1023) == 0) cursorPublish();
+    IOLockUnlock(modeLock);
+    return kIOReturnSuccess;
+}
+
+struct StageLock { IOLock *l; explicit StageLock(IOLock *lock) : l(lock) { IOLockLock(l); } ~StageLock() { IOLockUnlock(l); } };
+
+// A display surface for the next frame of IOSurface `id`: the one it already holds if it is not on the display, else a free one, else the oldest staged frame of another IOSurface
+// (a frame that was never shown is superseded). The scanned-out surface and the one before it are never given.
+IOReturn RedNaviProbe::leaseStaged(uint32_t id, uint32_t *surface) {
+    if (!modeLock || !fbReady || liveSwitch || !id) return kIOReturnNotReady;
+    const uint32_t n = scanoutSurfaces();
+    if (n < 3 || stagedQuarantine) return kIOReturnUnsupported;
+    StageLock guard(modeLock);
+    // The surface the engine reads now is never given. With non-waiting flips that is not always prevFront: two flips inside one frame leave the engine on the surface before both,
+    // and a lease of it had the next frame written while it was on the screen (flicker and black bands, 2026-11-22). When it cannot be read, frontSurface and prevFront are kept out.
+    const int scanned = scannedSurface();
+    int best = -1;
+    for (uint32_t i = 0; i < n; i++) {
+        if (i == frontSurface || static_cast<int>(i) == scanned || (scanned < 0 && i == prevFront)) continue;
+        if (staged[i].id == id) { best = static_cast<int>(i); break; }
+        if (best < 0 || (staged[i].id == 0 && staged[best].id != 0) || (staged[i].id != 0 && staged[best].id != 0 && staged[i].stamp < staged[best].stamp)) best = static_cast<int>(i);
+    }
+    if (best < 0) return kIOReturnNoResources;
+    for (uint32_t i = 0; i < n; i++) if (i != static_cast<uint32_t>(best) && staged[i].id == id) staged[i] = {};
+    staged[best] = {id, 0, ++stagedClock};
+    *surface = static_cast<uint32_t>(best);
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::commitStaged(uint32_t surface, uint32_t id) {
+    if (!modeLock || surface >= 3) return kIOReturnBadArgument;
+    StageLock guard(modeLock);
+    if (staged[surface].id != id) return kIOReturnNotFound;      // evicted since the lease
+    staged[surface].committed = 1;
+    staged[surface].stamp = ++stagedClock;
+    // WindowServer showed this IOSurface before the frame was committed (its transaction can come before the plug-in's command buffer has finished): the flip it asked for happens now.
+    // A commit for the IOSurface already on the display is the rest of that frame: CoreDisplay draws one frame in about three command buffers, and the transaction comes before
+    // the later ones finish. Without this flip the display kept the frame as it was after its first command buffer until the next transaction (suspected cause of the lag with
+    // staged frames, 2026-11-22; not verified, stagedStats[4] counts these flips). WindowServer does not draw into a ring surface that is shown again before another one is shown.
+    const bool pending = showPending == id, rest = !pending && frontId == id;
+    if (pending || rest) {
+        showPending = 0;
+        if (surface != frontSurface && present(surface, false) < 0) return kIOReturnIOError;
+        staged[surface] = {};
+        frontId = id;
+        stagedStats[pending ? 3 : 4]++;
+    }
+    return kIOReturnSuccess;
+}
+
+void RedNaviProbe::publishStagedStats() {
+    static const char *const names[] = {"tx-flipped", "tx-pending", "tx-nothing", "commit-pending-flip", "commit-rest-flip", "tx-wait-timeout"};
+    uint32_t v[6];
+    IOLockLock(modeLock);
+    memcpy(v, stagedStats, sizeof(v));
+    IOLockUnlock(modeLock);
+    rnPublish(this, "staged-stats", names, v, 6);
+}
+
+bool RedNaviProbe::flipLatched(uint32_t surface) {
+    uint32_t b2 = 0;
+    if (!fbReady || liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return true;
+    const uint64_t mc = kRNVramMcBase + scanoutOff(surface);
+    return !(rd((b2 + 0x61b) * 4) & (1u << 8)) && rd((b2 + 0x624) * 4) == static_cast<uint32_t>(mc) && rd((b2 + 0x625) * 4) == static_cast<uint32_t>(mc >> 32);
+}
+
+// WindowServer shows IOSurface `id` (the accelerator's display transaction): flip to its committed frame. Nothing committed: the frame on the display is already it.
+// Before the flip, the transaction waits for the previous flip to latch, for at most one refresh period and a quarter: that holds WindowServer to the refresh rate. Without
+// it the transaction was complete at once, WindowServer composed about 160 frames a second for a 60 Hz panel while dragging a window, and the desktop lagged badly. Waiting
+// after the flip instead (for its own latch) gave 30 transactions a second: WindowServer could not compose the next frame while the flip waited for the blank, and missed
+// every other one (2026-11-22). The shape is the reference driver's (NullMoth nvrm-accel.cpp, via the INTERMEDIARY session): a new transaction waits for the previous flip,
+// bounded to 1.25 refresh periods, re-checked in short sleeps. Unverified that the bound is right for modes other than 60 Hz.
+IOReturn RedNaviProbe::presentStaged(uint32_t id) {
+    if (!modeLock || !fbReady || liveSwitch || !id) return kIOReturnNotReady;
+    const uint32_t hz = selMode.refresh_hz ? selMode.refresh_hz : 60;
+    const uint32_t budgetMs = (1250 + hz - 1) / hz;     // 1.25 refresh periods, rounded up (21 ms at 60 Hz)
+    bool timedOut = true;
+    for (uint32_t ms = 0; ms < budgetMs; ms++) {        // the previous flip (frontSurface is the last surface flipped to); sleeps, does not spin
+        IOLockLock(modeLock);
+        const uint32_t prev = frontSurface;
+        IOLockUnlock(modeLock);
+        if (flipLatched(prev)) { timedOut = false; break; }
+        IOSleep(1);
+    }
+    // Stall detection (suggested by the author of a Navi 33 driver, who uses it): an expiry now and then is harmless, the next flip supersedes the pending one. Eight in a row
+    // mean the display may not be taking flips at all, while every transaction reports success: one long wait, and if the flip still has not latched, staged frames are turned
+    // off (the plug-in then copies into surface 0, which is shown again). Unverified on hardware: no expiry has happened yet.
+    if (timedOut && ++stagedExpiries >= 8) {
+        stagedExpiries = 0;
+        bool latched = false;
+        for (int i = 0; i < 100 && !latched; i++) { IOLockLock(modeLock); const uint32_t prev = frontSurface; IOLockUnlock(modeLock); latched = flipLatched(prev); if (!latched) IOSleep(1); }
+        if (!latched) {
+            StageLock guard(modeLock);
+            stagedQuarantine = true;
+            for (auto &f : staged) f = {};
+            showPending = 0; frontId = 0;
+            present(0, false);
+            IOLog("RedNavi: staged frames: the display did not take a flip in 100 ms after 8 expired waits; staged frames off, surface 0 shown\n");
+            setProperty("staged-quarantine", true);
+            return kIOReturnSuccess;
+        }
+    } else if (!timedOut) stagedExpiries = 0;
+    uint32_t total = 0;
+    {
+        StageLock guard(modeLock);
+        if (stagedQuarantine) return kIOReturnSuccess;
+        if (timedOut) stagedStats[5]++;
+        total = stagedStats[0] + stagedStats[1] + stagedStats[2] + 1;
+        int best = -1;
+        for (uint32_t i = 0; i < 3; i++) if (staged[i].id == id && staged[i].committed && (best < 0 || staged[i].stamp > staged[best].stamp)) best = static_cast<int>(i);
+        if (best < 0) {                              // its frame is still on the card: commitStaged flips when it arrives
+            bool leased = false;
+            for (uint32_t i = 0; i < 3; i++) if (staged[i].id == id) leased = true;
+            showPending = leased ? id : 0;
+            if (!leased) frontId = id;               // nothing new for it: the frame on the display is already it
+            stagedStats[leased ? 1 : 2]++;
+        } else {
+            showPending = 0;
+            if (static_cast<uint32_t>(best) != frontSurface && present(static_cast<uint32_t>(best), false) < 0) return kIOReturnIOError;
+            staged[best] = {};
+            frontId = id;
+            stagedStats[0]++;
+        }
+    }
+    if ((total & 511) == 0) publishStagedStats();
+    return kIOReturnSuccess;
+}
+
+IOReturn RedNaviProbe::callPlatformFunction(const OSSymbol *name, bool waitForFunction, void *p1, void *p2, void *p3, void *p4) {
+    if (name && name->isEqualTo("rednavi-cursor-image")) return cursorImage(static_cast<const uint32_t *>(p1), static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) >> 16, static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p2)) & 0xFFFF);
+    if (name && name->isEqualTo("rednavi-cursor-state")) return cursorState(static_cast<int32_t>(reinterpret_cast<intptr_t>(p1)), static_cast<int32_t>(reinterpret_cast<intptr_t>(p2)), p3 != nullptr);
+    if (name && name->isEqualTo("rednavi-set-mode")) return setModeLive(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
+    if (name && name->isEqualTo("rednavi-gpu-present")) return presentStaged(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(p1)));
+    if (name && name->isEqualTo("rednavi-gpu-frames")) { if (p1) *static_cast<uint32_t *>(p1) = gpuDirect; return kIOReturnSuccess; }
+    return IOService::callPlatformFunction(name, waitForFunction, p1, p2, p3, p4);
+}
+
+// Interpret the EDID and publish the modes as "modes" (strings like "1920x1080@60 148500 kHz"), plus the monitor name.
+void RedNaviProbe::publishModes(const uint8_t *edid, size_t len) {
+    if (rn_edid_parse(edid, len, &edidInfo) != 0) { IOLog("RedNavi: EDID: header or checksum wrong, no modes\n"); return; }
+    OSArray *list = OSArray::withCapacity(edidInfo.mode_count);
+    if (!list) return;
+    for (unsigned i = 0; i < edidInfo.mode_count; i++) {
+        const rn_mode &m = edidInfo.modes[i];
+        char line[64];
+        snprintf(line, sizeof(line), "%ux%u@%u %u kHz%s%s", m.hactive, m.vactive, m.refresh_hz, m.pclk_khz,
+                 m.preferred ? " preferred" : "", m.vic ? " (CTA)" : "");
+        OSString *str = OSString::withCString(line);
+        if (str) { list->setObject(str); str->release(); }
+        IOLog("RedNavi: EDID mode %u: %s\n", i, line);
+    }
+    setProperty("modes", list);
+    list->release();
+    OSString *name = OSString::withCString(edidInfo.name);
+    if (name) { setProperty("monitor-name", name); name->release(); }
+}
+
+bool RedNaviProbe::loadComponent(uint32_t mp0, const char *name, uint32_t cmd, const uint8_t *data, uint32_t len, uint32_t version) {
+    uint32_t r35 = (mp0 + kRNMp0C2pmsg35) * 4, r36 = (mp0 + kRNMp0C2pmsg36) * 4, r58 = (mp0 + kRNMp0C2pmsg58) * 4, r81 = (mp0 + kRNMp0C2pmsg81) * 4;
+
+    uint32_t st = 0;
+    for (int i = 0; i < 2000; i++) { st = rd(r35); if (st == kRNPspBlReady) break; IOSleep(1); }
+    if (st != kRNPspBlReady) { IOLog("RedNavi: PSP %s: bootloader not ready (C2PMSG_35 = 0x%08x)\n", name, st); return false; }
+
+    // psp_copy_fw: zero the whole 1 MB buffer, then copy the image.
+    if (len > kRNPspBufSize) { IOLog("RedNavi: PSP %s: image larger than the staging buffer\n", name); return false; }
+    for (uint32_t off = 0; off < kRNPspBufSize; off += 4) vramWrite(kRNPspBufVramOffset + off, 0);
+    uint32_t bad = 0;
+    for (uint32_t off = 0; off < len; off += 4) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < 4 && off + k < len; k++) v |= static_cast<uint32_t>(data[off + k]) << (8 * k);
+        vramWrite(kRNPspBufVramOffset + off, v);
+        if (vramRead(kRNPspBufVramOffset + off) != v) bad++;
+    }
+    IOLog("RedNavi: PSP %s: %u bytes (version 0x%x) in VRAM +0x%llx, %u mismatching dwords\n", name, len, version, kRNPspBufVramOffset, bad);
+    if (bad) return false;
+
+    uint32_t before81 = rd(r81);
+    wr(r36, static_cast<uint32_t>((kRNVramMcBase + kRNPspBufVramOffset) >> 20));
+    wr(r35, cmd);
+
+    if (cmd == kRNPspBlLoadSos) {
+        // amdgpu waits 20 ms, then for C2PMSG_81 (sOS sign of life) to change.
+        IOSleep(20);
+        for (int i = 0; i < 2000; i++) { if (rd(r81) != before81) break; IOSleep(1); }
+        IOLog("RedNavi: PSP %s: C2PMSG_81 = 0x%08x (was 0x%08x), C2PMSG_58 (sOS version) = 0x%08x, C2PMSG_35 = 0x%08x\n", name, rd(r81), before81, rd(r58), rd(r35));
+        return rd(r81) != before81;
+    }
+
+    IOSleep(5);
+    for (int i = 0; i < 2000; i++) { st = rd(r35); if (st == kRNPspBlReady) break; IOSleep(1); }
+    IOLog("RedNavi: PSP %s: after command C2PMSG_35 = 0x%08x, C2PMSG_36 = 0x%08x, C2PMSG_81 = 0x%08x\n", name, st, rd(r36), rd(r81));
+    return st == kRNPspBlReady;
+}
+
+void RedNaviProbe::loadPspChain() {
+#ifdef RN_HAVE_PSP_FW
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_psp_load", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: PSP load not requested (boot-arg rednavi_psp_load=1)\n");
+        return;
+    }
+    uint32_t mp0 = 0;
+    if (!ipBase(kRNHwIdMp0, &mp0)) { IOLog("RedNavi: PSP: no MP0 base\n"); return; }
+    if (((mp0 + kRNMp0C2pmsg81) * 4) + 4 > regs->getLength()) { IOLog("RedNavi: PSP: registers outside BAR\n"); return; }
+    if (rd((mp0 + kRNMp0C2pmsg81) * 4) != 0) { IOLog("RedNavi: PSP: sOS already alive, nothing to do\n"); return; }
+
+    uint32_t done = 0;
+    for (const auto &c : kRNPspChain) {
+        if (!loadComponent(mp0, c.name, c.cmd, c.data, c.size, c.version)) { IOLog("RedNavi: PSP chain stopped at %s\n", c.name); break; }
+        done++;
+    }
+    IOLog("RedNavi: PSP chain: %u of %u components accepted\n", done, (uint32_t)(sizeof(kRNPspChain) / sizeof(kRNPspChain[0])));
+    OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(done), 64);
+    if (n) { setProperty("psp-chain-done", n); n->release(); }
+    OSNumber *s81 = OSNumber::withNumber(static_cast<uint64_t>(rd((mp0 + kRNMp0C2pmsg81) * 4)), 64);
+    if (s81) { setProperty("psp-c2pmsg81-after", s81); s81->release(); }
+#else
+    IOLog("RedNavi: built without psp_fw.h, PSP load not available\n");
+#endif
+}
+
+bool RedNaviProbe::createPspRing() {
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_psp_ring", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: PSP ring not requested (boot-arg rednavi_psp_ring=1)\n");
+        return false;
+    }
+    uint32_t mp0 = 0;
+    if (!ipBase(kRNHwIdMp0, &mp0)) { IOLog("RedNavi: PSP ring: no MP0 base\n"); return false; }
+    uint32_t r64 = (mp0 + kRNMp0C2pmsg64) * 4, r69 = (mp0 + kRNMp0C2pmsg69) * 4, r70 = (mp0 + kRNMp0C2pmsg70) * 4, r71 = (mp0 + kRNMp0C2pmsg71) * 4;
+    uint32_t r81 = (mp0 + kRNMp0C2pmsg81) * 4;
+    if (r81 + 4 > regs->getLength()) { IOLog("RedNavi: PSP ring: registers outside BAR\n"); return false; }
+    if (rd(r81) == 0) { IOLog("RedNavi: PSP ring: sOS not alive (C2PMSG_81 = 0), skipping\n"); return false; }
+
+    // Wait for the sOS to be ready for ring creation.
+    uint32_t st = 0;
+    for (int i = 0; i < 2000; i++) { st = rd(r64); if ((st & kRNPspMboxMask) == 0x80000000u) break; IOSleep(1); }
+    IOLog("RedNavi: PSP ring: C2PMSG_64 before = 0x%08x\n", st);
+    if ((st & kRNPspMboxMask) != 0x80000000u) { IOLog("RedNavi: PSP ring: sOS not ready for ring creation\n"); return false; }
+
+    for (uint32_t off = 0; off < kRNPspRingSize; off += 4) vramWrite(kRNPspRingVramOffset + off, 0);
+    uint64_t mc = kRNVramMcBase + kRNPspRingVramOffset;
+    wr(r69, static_cast<uint32_t>(mc));
+    wr(r70, static_cast<uint32_t>(mc >> 32));
+    wr(r71, kRNPspRingSize);
+    wr(r64, kRNPspRingTypeKm << 16);
+    IOSleep(20);
+    for (int i = 0; i < 2000; i++) { st = rd(r64); if ((st & kRNPspMboxMask) == 0x80000000u) break; IOSleep(1); }
+    IOLog("RedNavi: PSP ring: C2PMSG_64 after = 0x%08x (0x80000000 = created), ring at MC 0x%llx\n", st, mc);
+    OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(st), 64);
+    if (n) { setProperty("psp-ring-status", n); n->release(); }
+    return (st & kRNPspMboxMask) == 0x80000000u;
+}
+
+// Submit one command through the kernel ring and wait for its fence (psp_ring_cmd_submit and
+// psp_cmd_submit_buf in amdgpu_psp.c). args go to psp_gfx_cmd_resp.cmd (+28); nresp dwords of
+// psp_gfx_cmd_resp.resp (+864) are returned.
+bool RedNaviProbe::pspSubmit(uint32_t cmdId, const uint32_t *args, uint32_t nargs, uint32_t *resp, uint32_t nresp) {
+    uint32_t mp0 = 0;
+    if (!ipBase(kRNHwIdMp0, &mp0)) return false;
+    uint32_t r67 = (mp0 + kRNMp0C2pmsg67) * 4;
+
+    for (uint32_t off = 0; off < 0x1000; off += 4) {
+        vramWrite(kRNPspCmdVramOffset + off, 0);
+        vramWrite(kRNPspFenceVramOffset + off, 0);
+    }
+    vramWrite(kRNPspCmdVramOffset + 8, cmdId);               // psp_gfx_cmd_resp.cmd_id
+    for (uint32_t i = 0; i < nargs; i++) vramWrite(kRNPspCmdVramOffset + 28 + i * 4, args[i]);
+
+    uint32_t wptr = rd(r67);                                  // in dwords; a frame is 16 dwords
+    uint32_t ringDw = kRNPspRingSize / 4;
+    if (wptr % 16 != 0 || wptr >= ringDw) { IOLog("RedNavi: PSP cmd: odd write pointer 0x%x, not sending\n", wptr); return false; }
+    uint64_t frame = kRNPspRingVramOffset + static_cast<uint64_t>(wptr) * 4;
+    uint64_t cmdMc = kRNVramMcBase + kRNPspCmdVramOffset, fenceMc = kRNVramMcBase + kRNPspFenceVramOffset;
+    uint32_t index = ++pspFence;
+    for (uint32_t off = 0; off < 64; off += 4) vramWrite(frame + off, 0);
+    vramWrite(frame + 0, static_cast<uint32_t>(cmdMc));
+    vramWrite(frame + 4, static_cast<uint32_t>(cmdMc >> 32));
+    vramWrite(frame + 12, static_cast<uint32_t>(fenceMc));
+    vramWrite(frame + 16, static_cast<uint32_t>(fenceMc >> 32));
+    vramWrite(frame + 20, index);
+    wr(r67, (wptr + 16) % ringDw);
+
+    uint32_t fence = 0;
+    for (int i = 0; i < 2000; i++) { fence = vramRead(kRNPspFenceVramOffset); if (fence == index) break; IOSleep(1); }
+    for (uint32_t i = 0; i < nresp; i++) resp[i] = vramRead(kRNPspCmdVramOffset + 864 + i * 4);
+    if (fence != index) IOLog("RedNavi: PSP cmd 0x%x: fence %u, expected %u\n", cmdId, fence, index);
+    return fence == index;
+}
+
+void RedNaviProbe::sendPspBootCfgGet() {
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_psp_cmd", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: PSP command not requested (boot-arg rednavi_psp_cmd=1)\n");
+        return;
+    }
+    // cmd.boot_cfg: timestamp, sub_cmd, boot_config, boot_config_valid
+    uint32_t args[4] = {0, kRNPspBootCfgGet, 0, 0};
+    uint32_t resp[17] = {};                                   // resp.status ... uresp.boot_cfg at dword 16
+    bool ok = pspSubmit(kRNPspCmdBootCfg, args, 4, resp, 17);
+    IOLog("RedNavi: PSP cmd BOOT_CFG_GET: fence %s, status = 0x%08x, boot_cfg = 0x%08x\n", ok ? "ok" : "missing", resp[0], resp[16]);
+    const char *names[3] = {"fence_ok", "status", "boot_cfg"};
+    uint32_t vals[3] = {ok, resp[0], resp[16]};
+    rnPublish(this, "psp-cmd-boot-cfg", names, vals, 3);
+}
+
+void RedNaviProbe::sendPspSetupTmr() {
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_psp_tmr", &arg, sizeof(arg)) || (arg != 1 && arg != 2)) {
+        IOLog("RedNavi: PSP SETUP_TMR not requested (boot-arg rednavi_psp_tmr=1, or 2 for the top of VRAM as Linux does)\n");
+        return;
+    }
+    if (!pspTmrSize) { IOLog("RedNavi: PSP SETUP_TMR: no TMR size from LOAD_TOC\n"); return; }
+    IODeviceMemory *bar0 = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+    if (!bar0) { IOLog("RedNavi: PSP SETUP_TMR: no BAR0\n"); return; }
+    uint64_t tmrOff = kRNPspTmrVramOffset;
+    if (arg == 2) {
+        // 2: where the Linux run of the same board put it ("reserve ... from 0x8..." in dmesg, minus the VRAM MC base), kept in the
+        // board's row (psp_tmr_mb). A board without it (or a 7700 XT, which matches the 7800 XT row with less VRAM) needs the offset
+        // from its own Linux log in rednavi_psp_tmr_off_mb.
+        uint32_t offMb = 0;
+        if (PE_parse_boot_argn("rednavi_psp_tmr_off_mb", &offMb, sizeof(offMb)) && offMb) tmrOff = static_cast<uint64_t>(offMb) << 20;
+        else if (board && board->psp_tmr_mb && vramMbytes + 64 >= board->vram_mb && vramMbytes <= board->vram_mb + 64) tmrOff = static_cast<uint64_t>(board->psp_tmr_mb) << 20;
+        else { IOLog("RedNavi: PSP SETUP_TMR: %u MB of VRAM, offset unknown: set rednavi_psp_tmr_off_mb from the Linux log\n", vramMbytes); return; }
+        if (tmrOff + pspTmrSize > (static_cast<uint64_t>(vramMbytes) << 20)) { IOLog("RedNavi: PSP SETUP_TMR: TMR 0x%llx + 0x%x is past the end of VRAM, not sent\n", tmrOff, pspTmrSize); return; }
+    }
+    uint64_t mc = kRNVramMcBase + tmrOff;                                      // GPU address
+    uint64_t pa = static_cast<uint64_t>(bar0->getPhysicalAddress()) + tmrOff;  // CPU physical address of the same bytes (amdgpu_gmc_vram_pa)
+    // cmd.cmd_setup_tmr: buf_phy_addr_lo/hi, buf_size, flags (bit 1 = virt_phy_addr), system_phy_addr_lo/hi
+    uint32_t args[6] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), pspTmrSize, 2u,
+                        static_cast<uint32_t>(pa), static_cast<uint32_t>(pa >> 32)};
+    uint32_t resp[1] = {};
+    bool ok = pspSubmit(kRNPspCmdSetupTmr, args, 6, resp, 1);
+    IOLog("RedNavi: PSP cmd SETUP_TMR (0x%x bytes at MC 0x%llx, PA 0x%llx): fence %s, status = 0x%08x\n", pspTmrSize, mc, pa, ok ? "ok" : "missing", resp[0]);
+    const char *names[3] = {"fence_ok", "status", "pa_lo"};
+    uint32_t vals[3] = {ok, resp[0], static_cast<uint32_t>(pa)};
+    rnPublish(this, "psp-cmd-setup-tmr", names, vals, 3);
+}
+
+void RedNaviProbe::sendPspLoadToc() {
+#ifdef RN_HAVE_PSP_FW
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_psp_toc", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: PSP LOAD_TOC not requested (boot-arg rednavi_psp_toc=1)\n");
+        return;
+    }
+    // psp_copy_fw: zero the staging buffer, copy the TOC, then point the command at it.
+    uint32_t len = sizeof(kRNPspToc);
+    for (uint32_t off = 0; off < kRNPspBufSize; off += 4) vramWrite(kRNPspBufVramOffset + off, 0);
+    for (uint32_t off = 0; off < len; off += 4) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < 4 && off + k < len; k++) v |= static_cast<uint32_t>(kRNPspToc[off + k]) << (8 * k);
+        vramWrite(kRNPspBufVramOffset + off, v);
+    }
+    uint64_t mc = kRNVramMcBase + kRNPspBufVramOffset;
+    // cmd.cmd_load_toc: toc_phy_addr_lo, toc_phy_addr_hi, toc_size
+    uint32_t args[3] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), len};
+    uint32_t resp[5] = {};                                    // status, session_id, fw_addr_lo, fw_addr_hi, tmr_size
+    bool ok = pspSubmit(kRNPspCmdLoadToc, args, 3, resp, 5);
+    IOLog("RedNavi: PSP cmd LOAD_TOC (%u bytes): fence %s, status = 0x%08x, tmr_size = 0x%08x\n", len, ok ? "ok" : "missing", resp[0], resp[4]);
+    const char *names[3] = {"fence_ok", "status", "tmr_size"};
+    uint32_t vals[3] = {ok, resp[0], resp[4]};
+    rnPublish(this, "psp-cmd-load-toc", names, vals, 3);
+    if (ok && resp[0] == 0) pspTmrSize = resp[4];
+#else
+    IOLog("RedNavi: built without psp_fw.h, LOAD_TOC not available\n");
+#endif
+}
+
+// Dump the DMCUB window, security and control registers into one property (all at DMU base index 2).
+void RedNaviProbe::dmcubSnapshot(const char *property) {
+    uint32_t dmu = 0;
+    if (!ipBase(kRNHwIdDmu, &dmu, 2)) return;
+    if ((dmu + 0x21a) * 4 + 4 > regs->getLength()) return;
+    OSDictionary *out = OSDictionary::withCapacity(64);
+    if (!out) return;
+    auto put = [&](const char *name, uint32_t dword) {
+        OSNumber *n = OSNumber::withNumber(static_cast<uint64_t>(rd((dmu + dword) * 4)), 64);
+        if (n) { out->setObject(name, n); n->release(); }
+    };
+    static const char *const base[8] = {"CW0_BASE", "CW1_BASE", "CW2_BASE", "CW3_BASE", "CW4_BASE", "CW5_BASE", "CW6_BASE", "CW7_BASE"};
+    static const char *const top[8] = {"CW0_TOP", "CW1_TOP", "CW2_TOP", "CW3_TOP", "CW4_TOP", "CW5_TOP", "CW6_TOP", "CW7_TOP"};
+    static const char *const off[8] = {"CW0_OFFSET", "CW1_OFFSET", "CW2_OFFSET", "CW3_OFFSET", "CW4_OFFSET", "CW5_OFFSET", "CW6_OFFSET", "CW7_OFFSET"};
+    static const char *const offHi[8] = {"CW0_OFFSET_HI", "CW1_OFFSET_HI", "CW2_OFFSET_HI", "CW3_OFFSET_HI", "CW4_OFFSET_HI", "CW5_OFFSET_HI", "CW6_OFFSET_HI", "CW7_OFFSET_HI"};
+    for (uint32_t n = 0; n < 8; n++) {
+        put(base[n], 0x1a5 + n);
+        put(top[n], 0x1ad + n);
+        put(off[n], 0x1b5 + 2 * n);
+        put(offHi[n], 0x1b6 + 2 * n);
+    }
+    put("REGION5_OFFSET", 0x198); put("REGION5_OFFSET_HI", 0x199); put("REGION5_TOP", 0x1a2);
+    put("TMR_AXI_SPACE", 0x21a); put("SEC_CNTL", 0x1ce); put("MEM_CNTL", 0x1cf);
+    put("CNTL", 0x1f6); put("CNTL2", 0x200); put("SCRATCH0", 0x1e3); put("SCRATCH1", 0x1e4);
+    put("FAULT_ADDR", 0x1fa); put("TIMER", 0x1fd);
+    setProperty(property, out);
+    out->release();
+}
+
+// psp_load_smu_fw (first thing psp_load_non_psp_fw does when autoload is supported): hand the SMU firmware to the sOS. Opt-in,
+// boot-arg rednavi_smu_load=1, needs RedNavi/smu_fw.h (tools/gen_smu_fw_header.py). Linux does this after SETUP_TMR and
+// before the other firmware; its SMU only answers messages afterwards.
+void RedNaviProbe::loadSmuFw() {
+#ifdef RN_HAVE_SMU_FW
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_smu_load", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: SMU firmware load not requested (boot-arg rednavi_smu_load=1)\n");
+        return;
+    }
+    if (kRNSmuFwSize > kRNPspBufSize) { IOLog("RedNavi: SMU firmware does not fit the staging buffer\n"); return; }
+    for (uint32_t off = 0; off < kRNPspBufSize; off += 4) vramWrite(kRNPspBufVramOffset + off, 0);
+    for (uint32_t off = 0; off < kRNSmuFwSize; off += 4) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < 4 && off + k < kRNSmuFwSize; k++) v |= static_cast<uint32_t>(kRNSmuFw[off + k]) << (8 * k);
+        vramWrite(kRNPspBufVramOffset + off, v);
+    }
+    uint64_t mc = kRNVramMcBase + kRNPspBufVramOffset;
+    uint32_t args[4] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), kRNSmuFwSize, kRNPspFwTypeSmu};
+    uint32_t resp[4] = {};
+    bool ok = pspSubmit(kRNPspCmdLoadIpFw, args, 4, resp, 4);
+    IOLog("RedNavi: PSP LOAD_IP_FW SMU (%u bytes, version 0x%x): fence %s, status = 0x%08x, fw_addr = 0x%08x%08x\n", kRNSmuFwSize, kRNSmuFwVersion, ok ? "ok" : "missing", resp[0], resp[3], resp[2]);
+    const char *pn[5] = {"fence_ok", "status", "fw_addr_lo", "fw_addr_hi", "fw_version"};
+    uint32_t pv[5] = {ok, resp[0], resp[2], resp[3], kRNSmuFwVersion};
+    rnPublish(this, "psp-load-smu", pn, pv, 5);
+    IOSleep(100);                                                           // let the SMU firmware come up
+#else
+    IOLog("RedNavi: built without RedNavi/smu_fw.h, SMU firmware load unavailable\n");
+#endif
+}
+
+// psp_load_non_psp_fw for the graphics block: every GC, SDMA, MES, IMU and RLC image goes to the sOS with LOAD_IP_FW in the order of
+// Linux's AMDGPU_UCODE_ID enum, and once RLC_G is in, GFX_CMD_ID_AUTOLOAD_RLC starts the RLC autoload. Then gfx_v11_0_wait_for_rlc_
+// autoload_complete: CP_STAT must read 0 and RLC_RLCS_BOOTLOAD_STATUS.BOOTLOAD_COMPLETE (bit 31) must be set. Opt-in, boot-arg
+// rednavi_gc_load=1, needs RedNavi/gc_fw.h (tools/gen_gc_fw_header.py).
+// gfx_v11_0_wait_for_rlc_autoload_complete: CP_STAT == 0 and RLC_RLCS_BOOTLOAD_STATUS.BOOTLOAD_COMPLETE. Publishes the values with `prefix`.
+void RedNaviProbe::gcStatus(OSDictionary *out, const char *prefix, uint32_t timeoutMs) {
+    uint32_t gc0 = 0, gc1 = 0;
+    if (!ipBase(kRNHwIdGc, &gc0, 0) || !ipBase(kRNHwIdGc, &gc1, 1)) return;
+    uint32_t cpStat = 0xFFFFFFFFu, boot = 0, ms = 0;
+    for (; ms < timeoutMs; ms++) {
+        cpStat = rd((gc0 + 0xf40) * 4);                             // regCP_STAT
+        boot = rd((gc1 + 0x4e82) * 4);                              // regRLC_RLCS_BOOTLOAD_STATUS
+        if (cpStat == 0 && (boot & 0x80000000u)) break;
+        IOSleep(1);
+    }
+    // Each read is followed by a look at SDMA0_VERSION (0x600 while the block is up): one of these reads may be what turns it off.
+    auto alive = [&](const char *name) {
+        char key[48];
+        snprintf(key, sizeof(key), "%safter_%s_sdma", prefix, name);
+        rnPublishOne(out, key, rd(0x1295 * 4));
+    };
+    struct { const char *name; uint32_t reg; } regs[] = {
+        {"grbm_status", (gc0 + 0xda4) * 4}, {"rlc_gpm_stat", (gc1 + 0x4e6b) * 4}, {"rlc_cntl", (gc1 + 0x4c00) * 4},
+        {"imu_scratch0", (gc1 + 0x4068) * 4},
+    };
+    char key[40];
+    snprintf(key, sizeof(key), "%swait_ms", prefix); rnPublishOne(out, key, ms);
+    snprintf(key, sizeof(key), "%scp_stat", prefix); rnPublishOne(out, key, cpStat);
+    snprintf(key, sizeof(key), "%sbootload_status", prefix); rnPublishOne(out, key, boot);
+    alive("cp_boot");
+    for (auto &r : regs) {
+        snprintf(key, sizeof(key), "%s%s", prefix, r.name);
+        rnPublishOne(out, key, rd(r.reg));
+        alive(r.name);
+    }
+    IOLog("RedNavi: GC status%s: CP_STAT=0x%08x BOOTLOAD_STATUS=0x%08x after %u ms\n", prefix, cpStat, boot, ms);
+}
+
+void RedNaviProbe::loadGcFw() {
+#ifdef RN_HAVE_GC_FW
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_gc_load", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: GC firmware load not requested (boot-arg rednavi_gc_load=1)\n");
+        return;
+    }
+    uint32_t okCount = 0, failIndex = 0xFFFFFFFFu, failStatus = 0, autoload = 0xFFFFFFFFu;
+    for (uint32_t i = 0; i < kRNGcFwCount; i++) {
+        const RNGcFw &f = kRNGcFw[i];
+        if (f.size > kRNPspBufSize) { IOLog("RedNavi: GC firmware %s does not fit the staging buffer\n", f.name); failIndex = i; break; }
+        for (uint32_t off = 0; off < f.size; off += 4) {
+            uint32_t v = 0;
+            for (uint32_t k = 0; k < 4 && off + k < f.size; k++) v |= static_cast<uint32_t>(kRNGcFwBlob[f.offset + off + k]) << (8 * k);
+            vramWrite(kRNPspBufVramOffset + off, v);
+        }
+        uint64_t mc = kRNVramMcBase + kRNPspBufVramOffset;
+        uint32_t args[4] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), f.size, f.type};
+        uint32_t resp[4] = {};
+        bool ok = pspSubmit(kRNPspCmdLoadIpFw, args, 4, resp, 4);
+        IOLog("RedNavi: GC firmware %s (type %u, %u bytes): fence %s, status 0x%08x\n", f.name, f.type, f.size, ok ? "ok" : "missing", resp[0]);
+        if (!ok || resp[0] != 0) { failIndex = i; failStatus = resp[0]; break; }
+        okCount++;
+        if (f.type == 8) {                                                  // GFX_FW_TYPE_RLC_G: all graphics firmware is in
+            uint32_t r[1] = {};
+            bool a = pspSubmit(kRNPspCmdAutoloadRlc, nullptr, 0, r, 1);
+            autoload = a ? r[0] : 0xFFFFFFFEu;
+            IOLog("RedNavi: AUTOLOAD_RLC: fence %s, status 0x%08x\n", a ? "ok" : "missing", r[0]);
+            if (!a || r[0] != 0) break;
+        }
+    }
+    OSDictionary *out = OSDictionary::withCapacity(16);
+    if (!out) return;
+    rnPublishOne(out, "images", kRNGcFwCount);
+    rnPublishOne(out, "loaded", okCount);
+    rnPublishOne(out, "fail_index", failIndex);
+    rnPublishOne(out, "fail_status", failStatus);
+    rnPublishOne(out, "autoload_status", autoload);
+    if (autoload == 0) gcStatus(out, "", 2000);                              // only touch GC registers once the autoload was accepted
+    setProperty("gc-load", out);
+    out->release();
+#else
+    IOLog("RedNavi: built without RedNavi/gc_fw.h, GC firmware load unavailable\n");
+#endif
+}
+
+// First command on the graphics engines (boot-arg rednavi_sdma_test=1, needs the GC firmware and the SMU features enabled so the RLC has
+// booted): enable the GC memory hub on VRAM, start SDMA0 on a ring in VRAM and have it write a magic value that the CPU then reads.
+// The GPU's interrupt: ack the IH ring (which re-arms the next one) and count it.
+void RedNaviProbe::msiHandler(OSObject *owner, IOInterruptEventSource *, int) {
+    RedNaviProbe *self = OSDynamicCast(RedNaviProbe, owner);
+    if (!self) return;
+    self->msiLastWptr = rn_ih_ack(&self->gpu, 4096);
+    self->msiCount = self->msiCount + 1;
+}
+
+int RedNaviProbe::waitMsi(void *ctx, uint32_t timeoutMs) {
+    RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
+    for (uint32_t ms = 0; ms < timeoutMs && self->msiCount == 0; ms++) IOSleep(1);
+    return self->msiCount != 0;
+}
+
+// The door from user space (docs/COMPAT.md, "The user client", interface in rn_uapi.h): buffers in host memory that the GPU reaches
+// through the GART, a way to hand the compute queue a command buffer, and a fence wait. Every buffer belongs to the connection that
+// created it and goes away with it; command buffers and fences must lie inside the connection's own buffers. The caller is still trusted
+// with the whole GPU (one shared address space): it needs administrator privilege unless boot-arg rednavi_uc_anyone=1 is set.
+// A wait for the GPU polls: the first 2 ms in 20 us steps (a frame's fence is usually done within a few hundred microseconds; IOSleep(1) alone made every wait cost a millisecond or more,
+// several per frame), then in 1 ms sleeps as before. `ms` counts only the sleeps.
+#define RN_WAIT_STEP(spins, ms) do { if ((spins) < 100) { IODelay(20); (spins)++; } else { IOSleep(1); (ms)++; } } while (0)
+
+class IOAccelRedNaviClient : public IOUserClient {
+    OSDeclareDefaultStructors(IOAccelRedNaviClient)
+    static constexpr uint32_t kMaxHandles = 32768;
+    uint32_t stageIdLo {0}, stageIdHi {0};          // the IOSurface the next lease or commit is for (RN_PRESENT_ID_LO / _HI)
+    bool setDirect {false};                        // this connection set RedNaviProbe::gpuDirect
+    RedNaviProbe *gpuOwner {nullptr};
+    IOLock *lock {nullptr};
+    int *boIdx {nullptr};                          // handle - 1 -> index in the probe's buffer table, -1 for a free handle
+    uint32_t boUsed {0};
+    struct Map { uint64_t va; uint64_t size; uint32_t handle; bool used; };
+    static constexpr uint32_t kMaxMaps = 65536;
+    Map *maps {nullptr};                           // what is mapped in this connection's address space
+    task_t ownerTask {nullptr};                    // the process that opened the connection (RN_UC_BO_USERPTR wires its memory)
+    int space {0};                                 // its address space (RedNaviProbe::vmAlloc); the VMID comes with each submit
+    int fenceIdx {-1};                             // the context's fence: a kernel-owned page, the GPU writes the sequence number of each finished submit to its first dword
+    uint32_t seqSubmitted {0};                     // the compute queue's counter (bit 31 clear)
+    uint32_t gfxSeqSubmitted {0};                  // the graphics queue's: bit 31 set once something was submitted
+    uint32_t lostFrom {1}, lostTo {0};             // sequence numbers dropped by the last queue reset (none when lostFrom > lostTo)
+    uint32_t gfxLostFrom {1}, gfxLostTo {0};       // the same for the graphics queue (numbers with bit 31 set)
+    friend class RedNaviProbe;
+
+    // Synchronisation objects (rn_uapi.h): the binary state and a timeline per object. Work that signals one is attached as a number of this connection's
+    // fence and counts as done when the fence has reached it; nothing here is in the kernel's way, it is all evaluated when somebody looks.
+    struct Syncobj {
+        bool used, binSignaled;
+        uint32_t binSeq;                           // work attached to the binary state (0: none)
+        uint64_t tlValue;                          // the timeline, as far as it is known to be done
+        struct { uint64_t point; uint32_t seq; } pend[8];   // work attached to timeline points
+        uint32_t npend;
+    };
+    static constexpr uint32_t kMaxSync = 512;
+    Syncobj *sync {nullptr};
+
+    // The buffer behind a handle, or -1.
+    int boOf(uint32_t handle) const {
+        if (handle == 0 || handle > kMaxHandles) return -1;
+        return boIdx[handle - 1];
+    }
+    // A program's address of `size` bytes as the 48 bits the page table is built over: the lower half as it is, the upper half only in canonical form (bits 63:47 all
+    // set) with the high bits dropped, as Linux does in the GEM_VA ioctl (AMDGPU_GMC_HOLE_MASK). A range does not cross the hole: it stays in its half.
+    static bool canonical(uint64_t va, uint64_t size, uint64_t *out) {
+        if (va < (1ull << 47)) {
+            if (size > (1ull << 47) - va) return false;
+            *out = va;
+            return true;
+        }
+        if (va < 0xffff800000000000ull || size > ~va + 1) return false;
+        *out = va & 0x0000FFFFFFFFFFFFull;
+        return true;
+    }
+    // Is [va, va + len) inside one mapping of this connection's address space?
+    bool inMap(uint64_t va, uint64_t len) const {
+        for (uint32_t i = 0; i < kMaxMaps; i++) {
+            if (!maps[i].used) continue;
+            if (va >= maps[i].va && len <= maps[i].size && va - maps[i].va <= maps[i].size - len) return true;
+        }
+        return false;
+    }
+    void unmapSlot(uint32_t i) {
+        gpuOwner->vmUnmap(space, maps[i].va / 4096, static_cast<uint32_t>(maps[i].size / 4096));
+        maps[i].used = false;
+    }
+    void freeAll() {
+        for (uint32_t i = 0; i < kMaxMaps; i++) if (maps[i].used) unmapSlot(i);   // the GPU must not reach a page after it is released
+        if (space > 0) {
+            IOLockLock(gpuOwner->queueLock);
+            if (gpuOwner->vmClient[space] == this) gpuOwner->vmClient[space] = nullptr;    // a reset must not look at this connection while its fence page goes away
+            IOLockUnlock(gpuOwner->queueLock);
+            gpuOwner->vmFree(space);
+            space = 0;
+        }
+        for (uint32_t i = 0; i < kMaxHandles; i++)
+            if (boIdx[i] >= 0) { gpuOwner->destroyBo(boIdx[i]); boIdx[i] = -1; }
+        boUsed = 0;
+        if (fenceIdx >= 0) { gpuOwner->destroyBo(fenceIdx); fenceIdx = -1; }
+    }
+    uint32_t fenceNow() const {
+        return *reinterpret_cast<volatile uint32_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy());
+    }
+    // Sequence numbers are 31-bit counters (bit 31 names the queue) compared modulo 2^31 against the fence of their queue.
+    uint32_t fenceWord(uint32_t ring) const {
+        return *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gpuOwner->bos[fenceIdx].md->getBytesNoCopy()) + ring * 8);
+    }
+    // Nothing submitted by this connection is still in a queue (a VMID bound to its space may be taken over).
+    bool idle() const {
+        return fenceIdx < 0 || ((!seqSubmitted || reached(seqSubmitted)) && (!gfxSeqSubmitted || reached(gfxSeqSubmitted)));
+    }
+    static bool seqDone(uint32_t fenceValue, uint32_t seq) { return ((fenceValue - seq) & 0x7fffffffu) < 0x40000000u; }
+    bool reached(uint32_t seq) const { return seqDone(fenceWord(seq >> 31), seq); }
+    Syncobj *findSync(uint32_t h) { return (h == 0 || h > kMaxSync || !sync[h - 1].used) ? nullptr : &sync[h - 1]; }
+    // The timeline value: the highest point whose work is done. Done work leaves the pending list.
+    uint64_t tlNow(Syncobj &s) {
+        uint64_t v = s.tlValue;
+        uint32_t keep = 0;
+        for (uint32_t i = 0; i < s.npend; i++) {
+            if (reached(s.pend[i].seq)) { if (s.pend[i].point > v) v = s.pend[i].point; }
+            else s.pend[keep++] = s.pend[i];
+        }
+        s.npend = keep;
+        s.tlValue = v;
+        return v;
+    }
+    bool binDone(Syncobj &s) {
+        if (s.binSignaled) return true;
+        if (s.binSeq && reached(s.binSeq)) { s.binSignaled = true; s.binSeq = 0; return true; }
+        return false;
+    }
+    bool isDone(Syncobj &s, uint64_t point) { return point == 0 ? binDone(s) : tlNow(s) >= point; }
+    // Is there work attached for this point, or has it been done?
+    bool isAttached(Syncobj &s, uint64_t point) {
+        if (isDone(s, point)) return true;
+        if (point == 0) return s.binSeq != 0;
+        for (uint32_t i = 0; i < s.npend; i++) if (s.pend[i].point >= point) return true;
+        return false;
+    }
+    bool canAttach(Syncobj &s, uint64_t point) {
+        if (point == 0) return true;
+        tlNow(s);
+        return s.npend < 8;
+    }
+    void attachWork(Syncobj &s, uint64_t point, uint32_t seq) {
+        if (point == 0) { s.binSignaled = false; s.binSeq = seq; return; }
+        if (s.npend < 8) { s.pend[s.npend].point = point; s.pend[s.npend].seq = seq; s.npend++; }
+    }
+    void signalNow(Syncobj &s, uint64_t point) {
+        if (point == 0) { s.binSignaled = true; s.binSeq = 0; }
+        else if (point > s.tlValue) s.tlValue = point;
+    }
+    // INFO queries (DRM_AMDGPU_INFO), answered in the caller's buffer, min(size, what the query returns) bytes as Linux does. The device info, the IP info and
+    // the firmware versions are what the Linux kernel answered on this card (the drm_info of its row in RedNavi/asic.cpp, tools/linux_amdgpu_info_raw.py), with the one thing the
+    // kext does differently: it submits to one compute queue only. What it cannot say yet is refused (kIOReturnUnsupported): the timestamp, the sensors, the video
+    // and user-queue queries.
+    static void putOut(void *out, uint32_t outSize, const void *v, size_t n) { memcpy(out, v, n < outSize ? n : outSize); }
+    IOReturn infoQuery(const drm_amdgpu_info *r, void *out, uint32_t outSize) {
+        memset(out, 0, outSize);
+        const struct rn_drm_info *li = gpuOwner->asic ? gpuOwner->asic->drm_info : nullptr;
+        if (!li) return kIOReturnUnsupported;                                // a card outside the ASIC table: nothing to answer with
+        const uint64_t gttTotal = gpuOwner->boBudget, gttUsed = gpuOwner->boBytes;      // the host memory that can be wired for buffers, and what is
+        switch (r->query) {
+        case AMDGPU_INFO_ACCEL_WORKING: { const uint32_t v = 1; putOut(out, outSize, &v, sizeof(v)); return kIOReturnSuccess; }
+        case AMDGPU_INFO_DEV_INFO: putOut(out, outSize, li->dev_info, li->dev_info_size); return kIOReturnSuccess;
+        case AMDGPU_INFO_HW_IP_COUNT: {                                      // only what the kext can submit to: one compute queue (Linux says 4 compute, 1 graphics, 2 SDMA)
+            const uint32_t v = r->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE ? 1 : (r->query_hw_ip.type == AMDGPU_HW_IP_GFX && gpuOwner->gfxQueueOk) ? 1 : 0;
+            putOut(out, outSize, &v, sizeof(v));
+            return kIOReturnSuccess;
+        }
+        case AMDGPU_INFO_HW_IP_INFO: {
+            uint8_t ip[sizeof(li->hw_ip_info[0])];
+            memset(ip, 0, sizeof(ip));
+            if (r->query_hw_ip.type == AMDGPU_HW_IP_COMPUTE && r->query_hw_ip.ip_instance == 0) {
+                memcpy(ip, li->hw_ip_info[AMDGPU_HW_IP_COMPUTE], sizeof(ip));
+                reinterpret_cast<drm_amdgpu_info_hw_ip *>(ip)->available_rings = 1;       // Linux: 0xf, four compute rings
+            }
+            if (r->query_hw_ip.type == AMDGPU_HW_IP_GFX && r->query_hw_ip.ip_instance == 0 && gpuOwner->gfxQueueOk) {
+                memcpy(ip, li->hw_ip_info[AMDGPU_HW_IP_GFX], sizeof(ip));                 // one graphics ring, as Linux (available_rings 1)
+            }
+            putOut(out, outSize, ip, sizeof(ip));
+            return kIOReturnSuccess;
+        }
+        case AMDGPU_INFO_FW_VERSION: {
+            for (uint32_t i = 0; i < li->fw_count; i++) {
+                if (li->fw[i].type != r->query_fw.fw_type) continue;
+                drm_amdgpu_info_firmware f;
+                f.ver = li->fw[i].version;
+                f.feature = li->fw[i].feature;
+                putOut(out, outSize, &f, sizeof(f));
+                return kIOReturnSuccess;
+            }
+            return kIOReturnBadArgument;                                     // a firmware this chip does not have: -EINVAL
+        }
+        case AMDGPU_INFO_READ_MMR_REG: {                                     // what RADV reads for the gpu info: GB_ADDR_CONFIG, offset 0x263e as the DRM interface numbers it (Linux answered 0x444 on this card)
+            if (r->read_mmr_reg.dword_offset != 0x263e || r->read_mmr_reg.count != 1) return kIOReturnUnsupported;
+            const uint32_t v = 0x00000444;
+            putOut(out, outSize, &v, sizeof(v));
+            return kIOReturnSuccess;
+        }
+        case AMDGPU_INFO_GPUVM_FAULT: {                                      // struct drm_amdgpu_info_gpuvm_fault: the address (a 4 KB page number in the registers), the status, the hub
+            u32 dg[11];
+            rn_compute_diag(&gpuOwner->gpu, dg);
+            struct { uint64_t addr; uint32_t status; uint32_t vmhub; } f = {(static_cast<uint64_t>(dg[5]) << 12) | (static_cast<uint64_t>(dg[6]) << 44), dg[4], 0};
+            putOut(out, outSize, &f, sizeof(f));
+            return kIOReturnSuccess;
+        }
+        case AMDGPU_INFO_MEMORY: {
+            drm_amdgpu_memory_info m;
+            memset(&m, 0, sizeof(m));
+            const uint64_t devTotal = gpuOwner->devPool.totalPages * 4096, visTotal = gpuOwner->visPool.totalPages * 4096;
+            const uint64_t devUsed = devTotal - gpuOwner->devPool.freePages * 4096, visUsed = visTotal - gpuOwner->visPool.freePages * 4096;
+            m.vram.total_heap_size = devTotal + visTotal; m.vram.usable_heap_size = devTotal + visTotal; m.vram.heap_usage = devUsed + visUsed; m.vram.max_allocation = RedNaviProbe::kBoMaxBytes;
+            m.cpu_accessible_vram.total_heap_size = visTotal; m.cpu_accessible_vram.usable_heap_size = visTotal; m.cpu_accessible_vram.heap_usage = visUsed; m.cpu_accessible_vram.max_allocation = RedNaviProbe::kBoMaxBytes;
+            m.gtt.total_heap_size = gttTotal; m.gtt.usable_heap_size = gttTotal; m.gtt.heap_usage = gttUsed; m.gtt.max_allocation = RedNaviProbe::kBoMaxBytes;
+            putOut(out, outSize, &m, sizeof(m));
+            return kIOReturnSuccess;
+        }
+        case AMDGPU_INFO_VRAM_GTT: {
+            drm_amdgpu_info_vram_gtt g;
+            g.vram_size = gpuOwner->devPool.totalPages * 4096 + gpuOwner->visPool.totalPages * 4096; g.vram_cpu_accessible_size = gpuOwner->visPool.totalPages * 4096; g.gtt_size = gttTotal;
+            putOut(out, outSize, &g, sizeof(g));
+            return kIOReturnSuccess;
+        }
+        case AMDGPU_INFO_VRAM_USAGE: case AMDGPU_INFO_VIS_VRAM_USAGE: {
+            const RedNaviProbe::VramPool &p = r->query == AMDGPU_INFO_VIS_VRAM_USAGE ? gpuOwner->visPool : gpuOwner->devPool;
+            const uint64_t v = r->query == AMDGPU_INFO_VIS_VRAM_USAGE ? (p.totalPages - p.freePages) * 4096
+                                                                      : (gpuOwner->devPool.totalPages - gpuOwner->devPool.freePages + gpuOwner->visPool.totalPages - gpuOwner->visPool.freePages) * 4096;
+            putOut(out, outSize, &v, sizeof(v));
+            return kIOReturnSuccess;
+        }
+        case AMDGPU_INFO_NUM_BYTES_MOVED: case AMDGPU_INFO_NUM_EVICTIONS: case AMDGPU_INFO_NUM_VRAM_CPU_PAGE_FAULTS: {
+            const uint64_t v = 0;
+            putOut(out, outSize, &v, sizeof(v));
+            return kIOReturnSuccess;
+        }
+        case AMDGPU_INFO_GTT_USAGE: putOut(out, outSize, &gttUsed, sizeof(gttUsed)); return kIOReturnSuccess;
+        case AMDGPU_INFO_MAX_IBS: {                                          // IBs per submit, one value per IP type: a submit of the kext takes one IB (Linux: 192, 125, 49, ...)
+            uint32_t v[16];
+            const uint32_t nIbs = li->max_ibs_count < 16 ? li->max_ibs_count : 16;
+            for (uint32_t i = 0; i < nIbs; i++) v[i] = (i == AMDGPU_HW_IP_COMPUTE || (i == AMDGPU_HW_IP_GFX && gpuOwner->gfxQueueOk)) ? 1 : 0;
+            putOut(out, outSize, v, nIbs * sizeof(v[0]));
+            return kIOReturnSuccess;
+        }
+        default:
+            return kIOReturnUnsupported;
+        }
+    }
+
+    // Waits for one (object, point): until work is attached (when `forSubmit`, else an object nothing was ever attached to is an error), then until it is done.
+    IOReturn syncWaitOne(Syncobj &s, uint64_t point, uint32_t timeoutMs, bool forSubmit, bool availableOnly) {
+        uint32_t ms = 0, spins = 0;
+        for (;;) {
+            if (availableOnly ? isAttached(s, point) : isDone(s, point)) return kIOReturnSuccess;
+            if (!forSubmit && !isAttached(s, point)) return kIOReturnBadArgument;
+            if (ms >= timeoutMs) return kIOReturnTimeout;
+            RN_WAIT_STEP(spins, ms);
+        }
+    }
+
+public:
+    bool start(IOService *provider) APPLE_KEXT_OVERRIDE {
+        gpuOwner = OSDynamicCast(RedNaviProbe, provider);
+        lock = IOLockAlloc();
+        boIdx = static_cast<int *>(IOMalloc(sizeof(int) * kMaxHandles));
+        maps = static_cast<Map *>(IOMalloc(sizeof(Map) * kMaxMaps));
+        sync = static_cast<Syncobj *>(IOMalloc(sizeof(Syncobj) * kMaxSync));
+        if (!boIdx || !maps || !sync) return false;
+        for (uint32_t i = 0; i < kMaxHandles; i++) boIdx[i] = -1;
+        if (!gpuOwner || !lock) return false;
+        memset(maps, 0, sizeof(Map) * kMaxMaps);
+        memset(sync, 0, sizeof(Syncobj) * kMaxSync);
+        space = gpuOwner->vmAlloc();
+        if (space < 0) { space = 0; return false; }    // kVmSpaces connections are open
+        fenceIdx = gpuOwner->createHostBo(4096);
+        if (fenceIdx < 0) return false;
+        IOLockLock(gpuOwner->queueLock);
+        gpuOwner->vmClient[space] = this;
+        IOLockUnlock(gpuOwner->queueLock);
+        return IOUserClient::start(provider);
+    }
+    void free() APPLE_KEXT_OVERRIDE {
+        if (lock && gpuOwner && boIdx && maps) freeAll();                // normally clientClose did it already
+        if (lock) { IOLockFree(lock); lock = nullptr; }
+        if (boIdx) { IOFree(boIdx, sizeof(int) * kMaxHandles); boIdx = nullptr; }
+        if (maps) { IOFree(maps, sizeof(Map) * kMaxMaps); maps = nullptr; }
+        if (sync) { IOFree(sync, sizeof(Syncobj) * kMaxSync); sync = nullptr; }
+        IOUserClient::free();
+    }
+    IOReturn clientClose() APPLE_KEXT_OVERRIDE {
+        if (lock && gpuOwner) {
+            IOLockLock(lock);
+            freeAll();                                  // the PTEs go invalid before the pages are released, so a late GPU access faults instead of corrupting memory
+            IOLockUnlock(lock);
+            if (setDirect) { gpuOwner->gpuDirect = 0; setDirect = false; for (auto &f : gpuOwner->staged) f = {}; gpuOwner->stagedQuarantine = false; }       // the plug-in is gone: the display pipe copies surfaces again
+            if (gpuOwner->frontSurface != 0) gpuOwner->present(0, false);   // a program that flipped to its own surface and went away: the desktop's surface is shown again
+        }
+        if (!isInactive()) terminate();
+        return kIOReturnSuccess;
+    }
+
+    // The buffer with handle `type` as the memory to map into the caller (IOConnectMapMemory64 with that type).
+    IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE {
+        if (!gpuOwner || !lock) return kIOReturnBadArgument;
+        IOLockLock(lock);
+        const int idx = boOf(type);
+        IOMemoryDescriptor *md = idx < 0 ? nullptr : gpuOwner->bos[idx].dom ? gpuOwner->bos[idx].vmd : static_cast<IOMemoryDescriptor *>(gpuOwner->bos[idx].md);
+        const bool vis = idx >= 0 && gpuOwner->bos[idx].dom == RN_BO_VRAM_VISIBLE;
+        if (md) md->retain();
+        IOLockUnlock(lock);
+        if (!md) return kIOReturnBadArgument;                     // not a buffer, or a device-local one: no CPU mapping
+        *options = vis ? kIOMapWriteCombineCache : 0;
+        *memory = md;
+        return kIOReturnSuccess;
+    }
+
+    // Exact struct sizes in and out, see rn_uapi.h.
+    static bool sized(const IOExternalMethodArguments *a, size_t in, size_t out) {
+        return a->structureInputSize == in && a->structureOutputSize == out && (!in || a->structureInput) && (!out || a->structureOutput) &&
+               a->scalarInputCount == 0 && a->scalarOutputCount == 0;
+    }
+
+    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args, IOExternalMethodDispatch *, OSObject *, void *) APPLE_KEXT_OVERRIDE {
+        if (!gpuOwner || !args || !lock) return kIOReturnBadArgument;
+        IOLockLock(lock);
+        IOReturn rc = kIOReturnBadArgument;
+        switch (selector) {
+        case RN_UC_INFO:
+            if (sized(args, 0, sizeof(rn_uc_info))) {
+                rn_uc_info *o = static_cast<rn_uc_info *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                o->version = RN_UAPI_VERSION;
+                o->doorbell_mapped = gpuOwner->doorbellKeep != nullptr;
+                o->gart_base = 0x2000000000ull;
+                o->gart_bytes = gpuOwner->boBudget;                // no longer a window: the host memory the kext may wire for buffers
+                o->max_bo_bytes = RedNaviProbe::kBoMaxBytes;
+                o->bo_count = boUsed;
+                o->bo_limit = kMaxHandles;
+                o->vm_va_start = RedNaviProbe::kVmMin;
+                o->vm_va_bytes = (1ull << 47) - RedNaviProbe::kVmMin;                // the lower half; the upper half is 0xffff800000000000 up to 2^64 - 4 MB
+                o->vmid = static_cast<uint32_t>(space);          // the address space; the VMID changes from submit to submit
+                o->va_map_limit = kMaxMaps;
+                o->gfx_queue = gpuOwner->gfxQueueOk ? 1 : 0;
+                if (gpuOwner->fbReady) { o->fb_width = gpuOwner->selMode.hactive; o->fb_height = gpuOwner->selMode.vactive; o->fb_pitch = gpuOwner->selPitch * 4; o->fb_surfaces = gpuOwner->scanoutSurfaces(); }
+                o->vram_bytes = gpuOwner->devPool.totalPages * 4096; o->vram_free = gpuOwner->devPool.freePages * 4096;
+                o->vram_vis_bytes = gpuOwner->visPool.totalPages * 4096; o->vram_vis_free = gpuOwner->visPool.freePages * 4096;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_BO_CREATE:
+            if (sized(args, sizeof(rn_uc_bo_create), sizeof(rn_uc_bo_info))) {
+                const rn_uc_bo_create *in = static_cast<const rn_uc_bo_create *>(args->structureInput);
+                const bool scan = in->flags == RN_BO_SCANOUT;
+                if (!scan && ((in->flags & ~(RN_BO_VRAM | RN_BO_VRAM_VISIBLE)) != 0 || in->flags == (RN_BO_VRAM | RN_BO_VRAM_VISIBLE) || in->size == 0 || in->size > RedNaviProbe::kBoMaxBytes)) break;
+                uint32_t h = 0;
+                while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
+                const int idx = scan ? gpuOwner->createScanoutBo(in->pad)
+                                : in->flags ? gpuOwner->createVramBo(static_cast<uint32_t>(in->size), in->flags == RN_BO_VRAM_VISIBLE)
+                                          : gpuOwner->createHostBo(static_cast<uint32_t>(in->size), false, false);   // not in the GART window: the address spaces map it from its page list
+                if (idx < 0) { rc = kIOReturnNoResources; break; }
+                boIdx[h] = idx;
+                boUsed++;
+                rn_uc_bo_info *o = static_cast<rn_uc_bo_info *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                o->handle = h + 1;
+                o->gpu_va = gpuOwner->bos[idx].gpuVa;
+                o->size = gpuOwner->bos[idx].size;
+                o->flags = gpuOwner->bos[idx].dom;
+                if (gpuOwner->bos[idx].dom) o->gpu_va = gpuOwner->bos[idx].vramOff;           // a VRAM buffer: its offset in VRAM
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_BO_USERPTR:
+            // A buffer over memory the caller already has (a page-aligned range of its own address space, such as an IOSurface's): the GPU reaches the same pages, nothing is copied.
+            if (sized(args, sizeof(rn_uc_bo_userptr), sizeof(rn_uc_bo_info)) && ownerTask) {
+                const rn_uc_bo_userptr *in = static_cast<const rn_uc_bo_userptr *>(args->structureInput);
+                if ((in->addr & 4095) || (in->size & 4095) || in->size == 0 || in->size > RedNaviProbe::kBoMaxBytes || in->flags != 0) break;
+                uint32_t h = 0;
+                while (h < kMaxHandles && boIdx[h] >= 0) h++;
+                if (h == kMaxHandles) { rc = kIOReturnNoResources; break; }
+                IOMemoryDescriptor *umd = IOMemoryDescriptor::withAddressRange(in->addr, in->size, kIODirectionInOut, ownerTask);
+                if (!umd) { rc = kIOReturnVMError; break; }
+                const int idx = gpuOwner->createHostBo(static_cast<uint32_t>(in->size), false, false, umd);   // like any host buffer: the address spaces map it from its page list
+                if (idx < 0) { umd->release(); rc = kIOReturnNoResources; break; }
+                boIdx[h] = idx;
+                boUsed++;
+                rn_uc_bo_info *o = static_cast<rn_uc_bo_info *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                o->handle = h + 1;
+                o->size = gpuOwner->bos[idx].size;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_BO_FREE:
+            if (sized(args, sizeof(rn_uc_bo_free), 0)) {
+                const uint32_t handle = static_cast<const rn_uc_bo_free *>(args->structureInput)->handle;
+                const int idx = boOf(handle);
+                if (idx < 0) break;
+                for (uint32_t i = 0; i < kMaxMaps; i++) if (maps[i].used && maps[i].handle == handle) unmapSlot(i);
+                gpuOwner->destroyBo(idx);
+                boIdx[handle - 1] = -1;
+                boUsed--;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_SUBMIT:
+            if ((sized(args, sizeof(rn_uc_submit), sizeof(rn_uc_submit_result)) || sized(args, sizeof(rn_uc_submit_chain), sizeof(rn_uc_submit_result))) && fenceIdx >= 0) {
+                const rn_uc_submit *in = static_cast<const rn_uc_submit *>(args->structureInput);   // the first member of rn_uc_submit_chain
+                const rn_uc_submit_chain *more = args->structureInputSize == sizeof(rn_uc_submit_chain) ? static_cast<const rn_uc_submit_chain *>(args->structureInput) : nullptr;
+                uint64_t ibVa = 0;
+                const bool gfx = (in->flags & RN_SUBMIT_GFX) != 0;
+                if ((in->flags & ~RN_SUBMIT_GFX) != 0 || (gfx && !gpuOwner->gfxQueueOk) || in->ib_dwords == 0 || in->ib_dwords > 0xFFFFF || (in->ib_va & 3) || !canonical(in->ib_va, in->ib_dwords * 4ull, &ibVa) || !inMap(ibVa, in->ib_dwords * 4ull)) break;
+                // A command buffer in the upper half of the address space hangs the compute queue (docs/COMPAT.md): the command processor does not run it and later
+                // dispatches of every connection stay dead until the next boot, a reset does not bring them back. Data and shaders up there work, so only this is refused.
+                if (ibVa >= (1ull << 47)) { rc = kIOReturnUnsupported; break; }
+                rn_gfx_ib chain[RN_UC_SUBMIT_MAX_IB] = {{ibVa, in->ib_dwords}};
+                const uint32_t ibCount = more ? more->ib_count : 1;
+                if (ibCount == 0 || ibCount > RN_UC_SUBMIT_MAX_IB || (!gfx && ibCount != 1)) break;
+                bool badIb = false;
+                for (uint32_t i = 1; i < ibCount && !badIb; i++) {                   // the same rules as for the first one
+                    const uint64_t va = more->chain_va[i - 1];
+                    const uint32_t dwords = more->chain_dwords[i - 1];
+                    uint64_t v = 0;
+                    badIb = dwords == 0 || dwords > 0xFFFFF || (va & 3) || !canonical(va, dwords * 4ull, &v) || v >= (1ull << 47) || !inMap(v, dwords * 4ull);
+                    chain[i] = {v, dwords};
+                }
+                if (badIb) break;
+                if (in->in_count > RN_UC_SUBMIT_SYNC_MAX || in->out_count > RN_UC_SUBMIT_SYNC_MAX) break;
+                bool badSync = false;
+                for (uint32_t i = 0; i < in->in_count; i++) if (!findSync(in->in[i].handle)) badSync = true;
+                for (uint32_t i = 0; i < in->out_count; i++) { Syncobj *o = findSync(in->out[i].handle); if (!o || !canAttach(*o, in->out[i].point)) badSync = true; }
+                if (badSync) break;
+                IOReturn waitRc = kIOReturnSuccess;                                 // the objects this work waits for, before anything goes to the ring
+                for (uint32_t i = 0; i < in->in_count && waitRc == kIOReturnSuccess; i++) waitRc = syncWaitOne(*findSync(in->in[i].handle), in->in[i].point, 10000, true, false);
+                if (waitRc != kIOReturnSuccess) { rc = waitRc; break; }
+                int hw = -1;                                                         // a VMID for this address space; one that has work in flight is not taken from another space
+                for (uint32_t waited = 0; hw < 0 && waited < 10000; waited++) { hw = gpuOwner->vmGrab(this, space); if (hw < 0) IOSleep(1); }
+                if (hw < 0) { rc = kIOReturnBusy; break; }
+                IOLockLock(gpuOwner->queueLock);
+                uint32_t seq = ((seqSubmitted + 1) & 0x7fffffffu) ? ((seqSubmitted + 1) & 0x7fffffffu) : 1;
+                if (gfx) seq = ((gfxSeqSubmitted + 1) & 0x7fffffffu) | 0x80000000u;
+                rn_gc_safe_mode(&gpuOwner->gpu, 1);                  // the graphics block stays awake until the wait returns
+                int r = gfx ? rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(hw))
+                            : rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(hw));
+                if (r == -EAGAIN && !gfx) {                                  // the ring stayed full for about 2 s: the queue is not draining, it is stuck
+                    uint32_t info[4];
+                    const int rr = gpuOwner->resetQueue(info);
+                    IOLog("RedNavi: ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
+                    if (rr == 0) r = rn_compute_submit_ib(&gpuOwner->gpu, kRNVramMcBase, gpuOwner->computeRingOff, 4096, ibVa, in->ib_dwords, gpuOwner->bos[fenceIdx].gpuVa, seq, static_cast<uint32_t>(hw));
+                }
+                if (r == -EAGAIN && gfx) {
+                    uint32_t info[4];
+                    const int rr = gpuOwner->resetGfxQueue(info);
+                    IOLog("RedNavi: graphics ring full and not draining, queue reset: %d (step %u)\n", rr, info[0]);
+                    if (rr == 0) r = rn_gfx_submit_chain(&gpuOwner->gpu, chain, ibCount, gpuOwner->bos[fenceIdx].gpuVa + 8, seq, static_cast<uint32_t>(hw));
+                }
+                if (r == 0) { if (gfx) gfxSeqSubmitted = seq; else seqSubmitted = seq; }   // taken under the queue lock, in the order the packets reach the ring
+                IOLockUnlock(gpuOwner->queueLock);
+                gpuOwner->vmUnpin(hw);
+                if (r == 0) {
+                    for (uint32_t i = 0; i < in->out_count; i++) attachWork(*findSync(in->out[i].handle), in->out[i].point, seq);
+                    rn_uc_submit_result *o = static_cast<rn_uc_submit_result *>(args->structureOutput);
+                    memset(o, 0, sizeof(*o));
+                    o->seq = seq;
+                    rc = kIOReturnSuccess;
+                } else {
+                    rc = r == -EAGAIN ? kIOReturnBusy : kIOReturnNoSpace;
+                }
+            }
+            break;
+        case RN_UC_WAIT_SEQ:
+            if (sized(args, sizeof(rn_uc_wait_seq), sizeof(rn_uc_wait_seq_result)) && fenceIdx >= 0) {
+                const rn_uc_wait_seq *in = static_cast<const rn_uc_wait_seq *>(args->structureInput);
+                const uint32_t ring = in->seq >> 31;
+                const uint32_t submitted = ring ? gfxSeqSubmitted : seqSubmitted;
+                if ((in->seq & 0x7fffffffu) == 0 || (ring && !gfxSeqSubmitted) || ((submitted - in->seq) & 0x7fffffffu) >= 0x40000000u) break;   // never submitted
+                const uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
+                const uint32_t fence0 = fenceWord(ring);
+                uint32_t ms = 0, spins = 0;
+                while (ms < timeout && !seqDone(fenceWord(ring), in->seq)) {
+                    RN_WAIT_STEP(spins, ms);
+                    if (ms == gpuOwner->hangMs && fenceWord(ring) == fence0) {            // no progress for the whole hang time: the queue is stuck
+                        uint32_t info[4];
+                        IOLockLock(gpuOwner->queueLock);
+                        const int rr = ring ? gpuOwner->resetGfxQueue(info) : gpuOwner->resetQueue(info);
+                        IOLockUnlock(gpuOwner->queueLock);
+                        IOLog("RedNavi: queue hung while waiting for sequence %u, reset: %d (step %u)\n", in->seq, rr, info[0]);
+                    }
+                }
+                rn_uc_wait_seq_result *o = static_cast<rn_uc_wait_seq_result *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                IOLockLock(gpuOwner->queueLock);
+                o->signaled = fenceWord(ring);
+                o->reached = seqDone(o->signaled, in->seq);
+                {
+                    const uint32_t from = ring ? gfxLostFrom : lostFrom, to = ring ? gfxLostTo : lostTo;
+                    if (o->reached && static_cast<int32_t>(in->seq - from) >= 0 && static_cast<int32_t>(to - in->seq) >= 0) o->status = RN_UC_SEQ_LOST;
+                }
+                IOLockUnlock(gpuOwner->queueLock);
+                if (timeout) rn_gc_safe_mode(&gpuOwner->gpu, 0);
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_PRESENT:
+            if (sized(args, sizeof(rn_uc_present), sizeof(rn_uc_present_result))) {
+                const rn_uc_present *in = static_cast<const rn_uc_present *>(args->structureInput);
+                if (in->surface == RN_PRESENT_FRAME_DONE) {          // not a flip: a desktop frame was rendered into the scanout by the GPU, the next display transaction need not copy
+                    gpuOwner->gpuDirect = 1; setDirect = true;
+                    rn_uc_present_result *o = static_cast<rn_uc_present_result *>(args->structureOutput);
+                    memset(o, 0, sizeof(*o));
+                    rc = kIOReturnSuccess;
+                    break;
+                }
+                if ((in->surface & 0xFFFE0000u) == 0xFFFC0000u || in->surface == RN_PRESENT_LEASE || (in->surface & ~0xFFu) == RN_PRESENT_COMMIT) {
+                    rn_uc_present_result *o = static_cast<rn_uc_present_result *>(args->structureOutput);
+                    memset(o, 0, sizeof(*o));
+                    if ((in->surface & 0xFFFF0000u) == RN_PRESENT_ID_LO) { stageIdLo = in->surface & 0xFFFFu; rc = kIOReturnSuccess; }
+                    else if ((in->surface & 0xFFFF0000u) == RN_PRESENT_ID_HI) { stageIdHi = in->surface & 0xFFFFu; rc = kIOReturnSuccess; }
+                    else if (in->surface == RN_PRESENT_LEASE) {
+                        uint32_t sf = 0;
+                        rc = gpuOwner->leaseStaged((stageIdHi << 16) | stageIdLo, &sf);
+                        if (rc == kIOReturnSuccess) o->status = sf;
+                    } else rc = gpuOwner->commitStaged(in->surface & 0xFFu, (stageIdHi << 16) | stageIdLo);
+                    break;
+                }
+                if ((in->flags & ~RN_PRESENT_WAIT) != 0) break;
+                const int pr = gpuOwner->present(in->surface, (in->flags & RN_PRESENT_WAIT) != 0);
+                if (pr < 0) break;
+                rn_uc_present_result *o = static_cast<rn_uc_present_result *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                o->status = static_cast<uint32_t>(pr);
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_VRAM_PEEK:
+            if (sized(args, sizeof(rn_uc_vram_peek), sizeof(rn_uc_vram_peek_result))) {
+                const rn_uc_vram_peek *in = static_cast<const rn_uc_vram_peek *>(args->structureInput);
+                if (in->count == 0 || in->count > 64 || (in->offset & 3) || in->offset >= (static_cast<uint64_t>(gpuOwner->vramMbytes) << 20) - 256) break;
+                rn_uc_vram_peek_result *o = static_cast<rn_uc_vram_peek_result *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                for (uint32_t i = 0; i < in->count; i++) o->v[i] = gpuOwner->vramRead(in->offset + i * 4ull);
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_BO_WAIT:
+            if (sized(args, sizeof(rn_uc_bo_wait), sizeof(rn_uc_bo_wait_result))) {
+                const rn_uc_bo_wait *in = static_cast<const rn_uc_bo_wait *>(args->structureInput);
+                const int idx = boOf(in->handle);
+                if (idx < 0 || gpuOwner->bos[idx].dom || in->offset > gpuOwner->bos[idx].size - 4 || (in->offset & 3)) break;   // host buffers only
+                uint32_t timeout = in->timeout_ms > 10000 ? 10000 : in->timeout_ms;
+                volatile uint32_t *w = reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(gpuOwner->bos[idx].md->getBytesNoCopy()) + in->offset);
+                uint32_t ms = 0;
+                while (ms < timeout && *w != in->value) { IOSleep(1); ms++; }
+                rn_uc_bo_wait_result *o = static_cast<rn_uc_bo_wait_result *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                o->reached = *w == in->value;
+                rn_gc_safe_mode(&gpuOwner->gpu, 0);
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_VA_MAP:
+            if (sized(args, sizeof(rn_uc_va_map), 0)) {
+                const rn_uc_va_map *in = static_cast<const rn_uc_va_map *>(args->structureInput);
+                const int idx = boOf(in->handle);
+                uint64_t va = 0;
+                if (idx < 0 || in->flags != 0 || in->size == 0 || ((in->va | in->offset | in->size) & 4095) || !canonical(in->va, in->size, &va)) break;
+                if (va < RedNaviProbe::kVmMin || in->size > RedNaviProbe::kVmEnd - va) break;
+                if (in->offset > gpuOwner->bos[idx].size || in->size > gpuOwner->bos[idx].size - in->offset) break;
+                bool clash = false;
+                uint32_t slot = kMaxMaps;
+                for (uint32_t i = 0; i < kMaxMaps; i++) {
+                    if (!maps[i].used) { if (slot == kMaxMaps) slot = i; continue; }
+                    if (va < maps[i].va + maps[i].size && maps[i].va < va + in->size) clash = true;
+                }
+                if (clash) break;
+                if (slot == kMaxMaps) { rc = kIOReturnNoResources; break; }
+                if (!gpuOwner->vmMap(space, idx, static_cast<uint32_t>(in->offset / 4096), va / 4096, static_cast<uint32_t>(in->size / 4096))) { rc = kIOReturnNoResources; break; }
+                maps[slot] = {va, in->size, in->handle, true};
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_VA_UNMAP:
+            if (sized(args, sizeof(rn_uc_va_unmap), 0)) {
+                const rn_uc_va_unmap *in = static_cast<const rn_uc_va_unmap *>(args->structureInput);
+                uint64_t va = 0;
+                if (!canonical(in->va, in->size, &va)) break;
+                for (uint32_t i = 0; i < kMaxMaps; i++)
+                    if (maps[i].used && maps[i].va == va && maps[i].size == in->size) { unmapSlot(i); rc = kIOReturnSuccess; break; }
+            }
+            break;
+        case RN_UC_INFO_QUERY:
+            if (args->structureInputSize == sizeof(drm_amdgpu_info) && args->structureInput && args->structureOutput && args->structureOutputSize > 0 && args->structureOutputSize <= 4096 &&
+                args->scalarInputCount == 0 && args->scalarOutputCount == 0) {
+                const drm_amdgpu_info *req = static_cast<const drm_amdgpu_info *>(args->structureInput);
+                const uint32_t outSize = req->return_size < args->structureOutputSize ? req->return_size : args->structureOutputSize;
+                rc = infoQuery(req, args->structureOutput, outSize);
+            }
+            break;
+        case RN_UC_SYNCOBJ_CREATE:
+            if (sized(args, sizeof(rn_uc_syncobj_create), sizeof(rn_uc_syncobj_create_result))) {
+                const rn_uc_syncobj_create *in = static_cast<const rn_uc_syncobj_create *>(args->structureInput);
+                if (in->flags & ~RN_UC_SYNCOBJ_CREATE_SIGNALED) break;
+                uint32_t h = 0;
+                while (h < kMaxSync && sync[h].used) h++;
+                if (h == kMaxSync) { rc = kIOReturnNoResources; break; }
+                memset(&sync[h], 0, sizeof(sync[h]));
+                sync[h].used = true;
+                sync[h].binSignaled = (in->flags & RN_UC_SYNCOBJ_CREATE_SIGNALED) != 0;
+                rn_uc_syncobj_create_result *o = static_cast<rn_uc_syncobj_create_result *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                o->handle = h + 1;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_SYNCOBJ_DESTROY:
+            if (sized(args, sizeof(rn_uc_syncobj_destroy), 0)) {
+                Syncobj *so = findSync(static_cast<const rn_uc_syncobj_destroy *>(args->structureInput)->handle);
+                if (!so) break;
+                so->used = false;
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_SYNCOBJ_WAIT:
+            if (sized(args, sizeof(rn_uc_syncobj_wait), sizeof(rn_uc_syncobj_wait_result))) {
+                const rn_uc_syncobj_wait *in = static_cast<const rn_uc_syncobj_wait *>(args->structureInput);
+                if (in->count == 0 || in->count > RN_UC_SYNC_MAX || in->timeout_nsec < 0 || (in->flags & ~7u)) break;
+                Syncobj *so[RN_UC_SYNC_MAX];
+                bool bad = false;
+                for (uint32_t i = 0; i < in->count; i++) { so[i] = findSync(in->handles[i]); if (!so[i]) bad = true; }
+                if (bad) break;
+                const bool all = in->flags & RN_UC_SYNCOBJ_WAIT_ALL, forSubmit = in->flags & RN_UC_SYNCOBJ_WAIT_FOR_SUBMIT, availOnly = in->flags & RN_UC_SYNCOBJ_WAIT_AVAILABLE;
+                const uint64_t ns = static_cast<uint64_t>(in->timeout_nsec) > 10000000000ull ? 10000000000ull : static_cast<uint64_t>(in->timeout_nsec);
+                const uint32_t timeoutMs = static_cast<uint32_t>(ns / 1000000);
+                uint32_t ms = 0, spins = 0;
+                for (;;) {
+                    uint32_t nDone = 0, first = 0xffffffffu;
+                    bool noWork = false;
+                    for (uint32_t i = 0; i < in->count; i++) {
+                        const bool ok = availOnly ? isAttached(*so[i], in->points[i]) : isDone(*so[i], in->points[i]);
+                        if (ok) { nDone++; if (first == 0xffffffffu) first = i; }
+                        else if (!forSubmit && !isAttached(*so[i], in->points[i])) noWork = true;
+                    }
+                    if (noWork) { rc = kIOReturnBadArgument; break; }       // as drm_syncobj_array_wait_timeout: an object nothing was ever attached to is an error unless the caller waits for a submit
+                    if (all ? nDone == in->count : nDone > 0) {
+                        rn_uc_syncobj_wait_result *o = static_cast<rn_uc_syncobj_wait_result *>(args->structureOutput);
+                        memset(o, 0, sizeof(*o));
+                        o->first_signaled = first == 0xffffffffu ? 0 : first;
+                        rc = kIOReturnSuccess;
+                        break;
+                    }
+                    if (ms >= timeoutMs) { rc = kIOReturnTimeout; break; }
+                    RN_WAIT_STEP(spins, ms);
+                }
+            }
+            break;
+        case RN_UC_SYNCOBJ_RESET:
+        case RN_UC_SYNCOBJ_SIGNAL:
+            if (sized(args, sizeof(rn_uc_syncobj_array), 0)) {
+                const rn_uc_syncobj_array *in = static_cast<const rn_uc_syncobj_array *>(args->structureInput);
+                if (in->count == 0 || in->count > RN_UC_SYNC_MAX) break;
+                Syncobj *so[RN_UC_SYNC_MAX];
+                bool bad = false;
+                for (uint32_t i = 0; i < in->count; i++) { so[i] = findSync(in->handles[i]); if (!so[i]) bad = true; }
+                if (bad) break;
+                for (uint32_t i = 0; i < in->count; i++) {
+                    if (selector == RN_UC_SYNCOBJ_RESET) { so[i]->binSignaled = false; so[i]->binSeq = 0; }
+                    else signalNow(*so[i], in->points[i]);
+                }
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_SYNCOBJ_QUERY:
+            if (sized(args, sizeof(rn_uc_syncobj_array), sizeof(rn_uc_syncobj_array))) {
+                const rn_uc_syncobj_array *in = static_cast<const rn_uc_syncobj_array *>(args->structureInput);
+                if (in->count == 0 || in->count > RN_UC_SYNC_MAX) break;
+                rn_uc_syncobj_array *o = static_cast<rn_uc_syncobj_array *>(args->structureOutput);
+                bool bad = false;
+                for (uint32_t i = 0; i < in->count; i++) if (!findSync(in->handles[i])) bad = true;
+                if (bad) break;
+                memcpy(o, in, sizeof(*o));
+                for (uint32_t i = 0; i < in->count; i++) o->points[i] = tlNow(*findSync(in->handles[i]));
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_SYNCOBJ_TRANSFER:
+            if (sized(args, sizeof(rn_uc_syncobj_transfer), 0)) {
+                const rn_uc_syncobj_transfer *in = static_cast<const rn_uc_syncobj_transfer *>(args->structureInput);
+                Syncobj *src = findSync(in->src_handle), *dst = findSync(in->dst_handle);
+                if (!src || !dst || in->flags != 0) break;
+                if (isDone(*src, in->src_point)) { signalNow(*dst, in->dst_point); rc = kIOReturnSuccess; break; }
+                uint32_t seq = 0;                                                     // not done yet: the destination waits for the same work
+                if (in->src_point == 0) seq = src->binSeq;
+                else for (uint32_t i = 0; i < src->npend; i++) if (src->pend[i].point >= in->src_point) { seq = src->pend[i].seq; break; }
+                if (seq == 0 || !canAttach(*dst, in->dst_point)) break;
+                attachWork(*dst, in->dst_point, seq);
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_FB_OVERRIDE: {
+            if (args->structureInputSize % 24 != 0 || args->structureInputSize > 24 * 16) break;
+            IOService *fb = nullptr;
+            if (OSIterator *it = gpuOwner->getClientIterator()) {
+                while (OSObject *o = it->getNextObject()) {
+                    IOService *c = OSDynamicCast(IOService, o);
+                    if (c && !strcmp(c->getMetaClass()->getClassName(), "AMDRedNaviFB")) { fb = c; break; }
+                }
+                it->release();
+            }
+            if (!fb) { rc = kIOReturnNotFound; break; }
+            OSData *d = OSData::withBytes(args->structureInput, args->structureInputSize);
+            OSDictionary *dict = OSDictionary::withCapacity(1);
+            if (d && dict) { dict->setObject("attr-override", d); rc = fb->setProperties(dict); }
+            if (d) d->release();
+            if (dict) dict->release();
+            break;
+        }
+        case RN_UC_QUEUE_RESET:
+            if ((sized(args, 0, sizeof(rn_uc_reset_result)) || sized(args, sizeof(uint32_t), sizeof(rn_uc_reset_result))) && fenceIdx >= 0) {
+                const bool gfx = args->structureInputSize != 0 && *static_cast<const uint32_t *>(args->structureInput) == 1;   // the optional input names the queue: 1 graphics, otherwise compute
+                if (gfx && !gpuOwner->gfxQueueOk) break;
+                uint32_t info[4];
+                IOLockLock(gpuOwner->queueLock);
+                const int rr = gfx ? gpuOwner->resetGfxQueue(info) : gpuOwner->resetQueue(info);
+                rn_uc_reset_result *o = static_cast<rn_uc_reset_result *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                o->status = rr == 0 ? 0 : (info[0] ? info[0] : 0xff);
+                o->resets = gfx ? gpuOwner->gfxQueueResets : gpuOwner->queueResets;
+                o->lost_from = gfx ? gfxLostFrom : lostFrom;
+                o->lost_to = gfx ? gfxLostTo : lostTo;
+                IOLockUnlock(gpuOwner->queueLock);
+                rc = kIOReturnSuccess;
+            }
+            break;
+        case RN_UC_DIAG:
+            if (sized(args, sizeof(rn_uc_diag_req), sizeof(rn_uc_diag))) {
+                const rn_uc_diag_req *req = static_cast<const rn_uc_diag_req *>(args->structureInput);
+                rn_uc_diag *o = static_cast<rn_uc_diag *>(args->structureOutput);
+                memset(o, 0, sizeof(*o));
+                u32 dg[11], d2[8], rs[4];
+                rn_compute_diag(&gpuOwner->gpu, dg);
+                rn_compute_diag2(&gpuOwner->gpu, d2);
+                rn_compute_ring_state(&gpuOwner->gpu, rs);
+                o->hqd_rptr = dg[0]; o->hqd_wptr = dg[1]; o->hqd_active = dg[2]; o->cp_stat = dg[3];
+                o->fault_status = dg[4]; o->fault_addr_lo = dg[5]; o->fault_addr_hi = dg[6]; o->ring_wptr = dg[7];
+                o->sdma0_version = dg[8]; o->grbm_status = dg[9]; o->rlc_gpm_stat = dg[10];
+                o->hqd_doorbell_control = d2[0]; o->cp_pq_status = d2[1]; o->doorbell_range_lower = d2[2]; o->doorbell_range_upper = d2[3];
+                o->doorbell_aper_en = d2[4]; o->pq_base = d2[5]; o->pq_control = d2[6]; o->mqd_base = d2[7];
+                o->ring_rptr_word = rs[0]; o->ring_wptr_word = rs[1]; o->driver_wptr = rs[2]; o->ring_full_waits = rs[3];
+                o->seq_submitted = seqSubmitted; o->seq_signaled = fenceIdx >= 0 ? fenceNow() : 0;
+                { u32 fs[2]; rn_vm_flush_stats(fs); o->flush_failures = fs[0]; o->flush_last_ack = fs[1]; }
+                o->queue_resets = gpuOwner->queueResets; o->gfx_queue_resets = gpuOwner->gfxQueueResets;
+                rn_gfx_ring_pointers(&gpuOwner->gpu, &o->gfx_rptr, &o->gfx_wptr);
+                if (req->flags & RN_UC_DIAG_CLEAR_FAULT) rn_vm_clear_fault(&gpuOwner->gpu);
+                rc = kIOReturnSuccess;
+            }
+            break;
+        }
+        IOLockUnlock(lock);
+        return rc;
+    }
+};
+OSDefineMetaClassAndStructors(IOAccelRedNaviClient, IOUserClient)
+
+// The queue is shared by every connection, so a reset drops everybody's work. Each connection's numbers from the last fence value it saw to the last it
+// submitted are lost; the fence then jumps to the last submitted number so that no wait is left hanging (the work that finished before keeps its result).
+int RedNaviProbe::resetQueue(uint32_t info[4]) {
+    uint32_t *const before = resetBefore;
+    for (uint32_t v = 1; v <= kVmSpaces; v++) before[v] = vmClient[v] ? vmClient[v]->fenceNow() : 0;
+    const int rr = rn_compute_queue_reset(&gpu, info);
+    queueResets++;
+    if (rr != 0) return rr;
+    for (uint32_t v = 1; v <= kVmSpaces; v++) {
+        IOAccelRedNaviClient *c = vmClient[v];
+        if (!c) continue;
+        c->lostFrom = before[v] + 1;
+        c->lostTo = c->seqSubmitted;
+        *reinterpret_cast<volatile uint32_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) = c->seqSubmitted;
+    }
+    return 0;
+}
+
+// The graphics queue's reset: same bookkeeping, with the fence in dword 2 and sequence numbers that carry bit 31.
+int RedNaviProbe::resetGfxQueue(uint32_t info[4]) {
+    uint32_t *const before = resetBefore;
+    for (uint32_t v = 1; v <= kVmSpaces; v++) before[v] = vmClient[v] ? vmClient[v]->fenceWord(1) : 0;
+    const int rr = rn_gfx_queue_reset(&gpu, info);
+    gfxQueueResets++;
+    if (rr != 0) return rr;
+    for (uint32_t v = 1; v <= kVmSpaces; v++) {
+        IOAccelRedNaviClient *c = vmClient[v];
+        if (!c) continue;
+        c->gfxLostFrom = (before[v] + 1) | 0x80000000u;
+        c->gfxLostTo = c->gfxSeqSubmitted;
+        *reinterpret_cast<volatile uint32_t *>(static_cast<uint8_t *>(bos[c->fenceIdx].md->getBytesNoCopy()) + 8) = c->gfxSeqSubmitted;
+    }
+    return 0;
+}
+
+IOReturn RedNaviProbe::newUserClient(task_t owningTask, void *securityID, UInt32 type, IOUserClient **handler) {
+    if (!gpuLive || !doorbellKeep || !handler) return kIOReturnNotReady;
+    uint32_t anyone = 0;
+    if (!(PE_parse_boot_argn("rednavi_uc_anyone", &anyone, sizeof(anyone)) && anyone == 1) &&
+        IOUserClient::clientHasPrivilege(securityID, kIOClientPrivilegeAdministrator) != kIOReturnSuccess)
+        return kIOReturnNotPrivileged;
+    IOAccelRedNaviClient *c = OSTypeAlloc(IOAccelRedNaviClient);
+    if (!c) return kIOReturnNoMemory;
+    c->ownerTask = owningTask;
+    if (!c->initWithTask(owningTask, securityID, type) || !c->attach(this) || !c->start(this)) {
+        c->detach(this);
+        c->release();
+        return kIOReturnError;
+    }
+    *handler = c;
+    return kIOReturnSuccess;
+}
+
+struct RNLockGuard {
+    IOLock *l;
+    explicit RNLockGuard(IOLock *lk) : l(lk) { if (l) IOLockLock(l); }
+    ~RNLockGuard() { if (l) IOLockUnlock(l); }
+};
+
+void RedNaviProbe::destroyBo(int idx) {
+    RNLockGuard g(boLock);
+    if (idx < 0 || idx >= static_cast<int>(kBoCap) || !bos[idx].size) return;
+    if (bos[idx].gart) {
+        const uint32_t firstPage = static_cast<uint32_t>((bos[idx].gpuVa - 0x2000000000ull) / 4096);
+        for (uint32_t p = 0; p < bos[idx].size / 4096; p++) rn_gart_unmap_page(&gpu, &gmcLive, firstPage + p);
+        rn_gart_flush(&gpu);
+    }
+    if (bos[idx].dom) {
+        if (!bos[idx].fixed) (bos[idx].dom == RN_BO_VRAM_VISIBLE ? visPool : devPool).release(bos[idx].vramOff, bos[idx].size);
+        if (bos[idx].vmd) bos[idx].vmd->release();
+        bos[idx] = {};
+        return;
+    }
+    if (bos[idx].bus) IOFree(bos[idx].bus, sizeof(uint64_t) * (bos[idx].size / 4096));
+    boBytes -= bos[idx].size;
+    if (bos[idx].dma) { bos[idx].dma->complete(); bos[idx].dma->clearMemoryDescriptor(); bos[idx].dma->release(); }
+    if (bos[idx].umd) { bos[idx].umd->complete(); bos[idx].umd->release(); } else bos[idx].md->release();
+    bos[idx] = {};
+}
+
+static inline uint64_t rnRd64(struct rn_device *adev, uint64_t off) {
+    return static_cast<uint64_t>(rn_vram_rd32(adev, off)) | (static_cast<uint64_t>(rn_vram_rd32(adev, off + 4)) << 32);
+}
+
+uint64_t RedNaviProbe::vmPageAlloc(int space) {
+    VmSpace &sp = vmSpace[space];
+    if (sp.npages == sp.cap) {                                            // the list of the space's pages grows by doubling
+        const uint32_t ncap = sp.cap ? sp.cap * 2 : 16;
+        uint32_t *np = static_cast<uint32_t *>(IOMalloc(ncap * sizeof(uint32_t)));
+        if (!np) return 0;
+        if (sp.pages) { memcpy(np, sp.pages, sp.npages * sizeof(uint32_t)); IOFree(sp.pages, sp.cap * sizeof(uint32_t)); }
+        sp.pages = np; sp.cap = ncap;
+    }
+    for (uint32_t w = 0; w < kVmPoolTotal / 32; w++) {
+        if (vmPool[w] == 0xffffffffu) continue;
+        uint32_t b = 0;
+        while (vmPool[w] & (1u << b)) b++;
+        vmPool[w] |= 1u << b;
+        const uint32_t page = w * 32 + b;
+        sp.pages[sp.npages++] = page;
+        const uint64_t off = kVmTables + static_cast<uint64_t>(page) * 4096;
+        for (uint32_t o = 0; o < 4096; o += 4) rn_vram_wr32(&gpu, off + o, 0);   // VRAM keeps its contents over a warm reboot
+        return off;
+    }
+    return 0;
+}
+
+// The page table (PTB) that holds the PTE of the 4 KB page `vaPage`, walking PDB2, PDB1, PDB0 from the root; with `create` the missing directories
+// and the table are made. A directory entry is the VRAM offset of the next table with the VALID bit (amdgpu_vm_pde_update, gmc_v11_0_get_vm_pde).
+bool RedNaviProbe::vmPtb(int vmid, uint64_t vaPage, bool create, uint64_t *ptbOff) {   // vmid here is the address space
+    uint64_t table = vmSpace[vmid].root;
+    uint64_t badSlot = 0, badEntry = 0; int badShift = 0;
+    for (int shift = 27; shift >= 9; shift -= 9) {
+        const uint64_t slot = table + ((vaPage >> shift) & 0x1ff) * 8;
+        uint64_t entry = rnRd64(&gpu, slot);
+        if ((entry & 1) && ((entry & 0x0000FFFFFFFFF000ull) < kVmTables || (entry & 0x0000FFFFFFFFF000ull) >= kVmTables + static_cast<uint64_t>(kVmPoolTotal) * 4096) && !badSlot) { badSlot = slot; badEntry = entry; badShift = shift; }
+        if (!(entry & 1)) {
+            if (!create) return false;
+            const uint64_t next = vmPageAlloc(vmid);
+            if (!next) return false;
+            entry = next | 1;
+            rn_vm_write_pte(&gpu, slot - ((vaPage >> shift) & 0x1ff) * 8, static_cast<uint32_t>((vaPage >> shift) & 0x1ff), entry);
+        }
+        table = entry & 0x0000FFFFFFFFF000ull;
+    }
+    // A table outside the page-table pools would have PTEs written over whatever lives there (the scanout, in the observed case): refused, and the first offenders are
+    // published as vm-bad-ptb so that the cause can be read off a boot.
+    if (table < kVmTables || table >= kVmTables + static_cast<uint64_t>(kVmPoolTotal) * 4096) {
+        static uint32_t bad;
+        if (bad++ < 8) { char key[24]; snprintf(key, sizeof key, "vm-bad-ptb-%u", bad); char val[160]; snprintf(val, sizeof val, "vmid %d va page 0x%llx table 0x%llx shift %d slot 0x%llx entry 0x%llx", vmid, vaPage, table, badShift, badSlot, badEntry); setProperty(key, val); }
+        return false;
+    }
+    *ptbOff = table;
+    return true;
+}
+
+int RedNaviProbe::vmAlloc() {
+    RNLockGuard g(boLock);
+    if (!gpuLive) return -1;
+    int space = -1;
+    for (uint32_t v = 1; v <= kVmSpaces; v++) if (!vmSpace[v].used) { space = static_cast<int>(v); break; }
+    if (space < 0) return -1;
+    if (!vmReady) {
+        rn_vm_enable_contexts(&gpu, 0, kVmEnd - 1, 3, 1, kVmHw);
+        vmReady = true;
+    }
+    VmSpace &sp = vmSpace[space];
+    sp = VmSpace {};
+    sp.used = true;                                                       // so that vmPageAlloc has a space to put the page in
+    const uint64_t root = vmPageAlloc(space);
+    if (!root) { if (sp.pages) IOFree(sp.pages, sp.cap * sizeof(uint32_t)); sp = VmSpace {}; return -1; }
+    sp.root = root;
+    return space;
+}
+
+void RedNaviProbe::vmFree(int space) {
+    RNLockGuard g(boLock);
+    if (space < 1 || space > static_cast<int>(kVmSpaces) || !vmSpace[space].used) return;
+    VmSpace &sp = vmSpace[space];
+    if (sp.vmid > 0) {
+        rn_vm_bind(&gpu, sp.vmid, 0);
+        vmSlot[sp.vmid].space = 0;
+    }
+    for (uint32_t i = 0; i < sp.npages; i++) vmPool[sp.pages[i] / 32] &= ~(1u << (sp.pages[i] % 32));
+    if (sp.pages) IOFree(sp.pages, sp.cap * sizeof(uint32_t));
+    sp = VmSpace {};
+}
+
+// A VMID for the work the connection is about to submit (amdgpu_vmid_grab): the one its space is bound to, else a free one, else the least recently used one whose space has nothing
+// in flight (both queues' fences have reached everything that space submitted). The bind drops the TLBs of that VMID. The VMID stays pinned until the packets are in the ring (vmUnpin):
+// from then on the space's own fence says whether it is busy.
+int RedNaviProbe::vmGrab(IOAccelRedNaviClient *c, int space) {
+    RNLockGuard g(boLock);
+    if (!gpuLive || space < 1 || !vmSpace[space].used) return -1;
+    VmSpace &sp = vmSpace[space];
+    int v = sp.vmid;
+    if (v <= 0) {
+        int best = -1;
+        for (uint32_t i = 1; i <= kVmHw; i++) {
+            if (vmSlot[i].space == 0) { best = static_cast<int>(i); break; }
+            if (vmSlot[i].pins) continue;
+            IOAccelRedNaviClient *o = vmClient[vmSlot[i].space];
+            if (o && !o->idle()) continue;
+            if (best < 0 || vmSlot[i].lastUse < vmSlot[best].lastUse) best = static_cast<int>(i);
+        }
+        if (best < 0) return -1;
+        if (vmSlot[best].space) vmSpace[vmSlot[best].space].vmid = 0;
+        rn_vm_bind(&gpu, best, sp.root);
+        vmSlot[best].space = space;
+        sp.vmid = best;
+        v = best;
+    }
+    vmSlot[v].pins++;
+    vmSlot[v].lastUse = ++vmTick;
+    (void)c;
+    return v;
+}
+
+void RedNaviProbe::vmUnpin(int vmid) {
+    RNLockGuard g(boLock);
+    if (vmid >= 1 && vmid <= static_cast<int>(kVmHw) && vmSlot[vmid].pins) vmSlot[vmid].pins--;
+}
+
+bool RedNaviProbe::vmMap(int vmid, int boIdx, uint32_t boPage, uint64_t vaPage, uint32_t pages) {
+    RNLockGuard g(boLock);
+    const uint64_t *bus = bos[boIdx].bus;
+    const bool vram = bos[boIdx].dom != 0;                 // a VRAM buffer is contiguous: page i is at kRNVramMcBase + vramOff + i * 4096
+    const uint64_t vramPa = bos[boIdx].vramOff;           // the PTE of a local page holds the offset in VRAM, not the MC address (measured 2026-11-02: with 0x80_0000_0000 added the GPU's writes vanish)
+    // System pages of a program's address space are mapped MTYPE_NC, as Linux maps GTT buffers (gmc_v11_0_get_vm_pte): the GL2 caches them and does device-scope atomics
+    // itself. With MTYPE_UC (all buffers but userptr ones until 2026-11-23) an atomic on host memory goes out as a PCIe AtomicOp, which macOS never enables on the GPU
+    // (Linux does, pci_enable_atomic_ops_to_root): every atomic was dropped, and Geekbench's histograms, counters and min/max came out empty. Coherence: each job starts with
+    // an ACQUIRE_MEM that invalidates the GL2 and ends with a RELEASE_MEM that writes it back (gfx11.cpp). The GART keeps MTYPE_UC.
+    static int ucUserptr = -1;                             // boot-arg rednavi_userptr_uc=1: map a program's system pages uncached, the way before 2026-11-08 (userptr) and 2026-11-23 (the rest)
+    if (ucUserptr < 0) { uint32_t v = 0; ucUserptr = PE_parse_boot_argn("rednavi_userptr_uc", &v, sizeof(v)) && v == 1; }
+    const bool ncData = !ucUserptr;
+    uint64_t ptb = 0;
+    bool ok = true;
+    uint32_t done = 0;
+    for (; done < pages; done++) {
+        const uint64_t vp = vaPage + done;
+        if (done == 0 || (vp & 0x1ff) == 0) { if (!vmPtb(vmid, vp, true, &ptb)) { ok = false; break; } }
+        rn_vm_write_pte(&gpu, ptb, static_cast<uint32_t>(vp & 0x1ff), vram ? rn_vram_pte(vramPa + static_cast<uint64_t>(boPage + done) * 4096) : ncData ? rn_system_pte_nc(bus[boPage + done]) : rn_system_pte(bus[boPage + done]));
+    }
+    if (!ok) {                                       // leave nothing half mapped
+        for (uint32_t p = 0; p < done; p++) {
+            const uint64_t vp = vaPage + p;
+            if (p == 0 || (vp & 0x1ff) == 0) { if (!vmPtb(vmid, vp, false, &ptb)) continue; }
+            rn_vm_write_pte(&gpu, ptb, static_cast<uint32_t>(vp & 0x1ff), 0);
+        }
+    }
+    if (vmSpace[vmid].vmid > 0) rn_vm_flush(&gpu, vmSpace[vmid].vmid);         // an unbound space is flushed when a VMID is bound to it
+    return ok;
+}
+
+void RedNaviProbe::vmUnmap(int vmid, uint64_t vaPage, uint32_t pages) {
+    RNLockGuard g(boLock);
+    uint64_t ptb = 0;
+    bool have = false;
+    for (uint32_t p = 0; p < pages; p++) {
+        const uint64_t vp = vaPage + p;
+        if (p == 0 || (vp & 0x1ff) == 0) have = vmPtb(vmid, vp, false, &ptb);
+        if (have) rn_vm_write_pte(&gpu, ptb, static_cast<uint32_t>(vp & 0x1ff), 0);
+    }
+    if (vmSpace[vmid].vmid > 0) rn_vm_flush(&gpu, vmSpace[vmid].vmid);
+}
+
+int RedNaviProbe::createHostBo(uint32_t size, bool writeCombine, bool gart, IOMemoryDescriptor *umd) {
+    RNLockGuard g(boLock);
+    int slot = -1;
+    for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
+    if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+    if (!gpuLive || !bos || slot < 0 || size == 0 || size > kBoMaxBytes) return -1;
+    size = (size + 4095u) & ~4095u;
+    const uint32_t pages = size / 4096;
+    if (gart && gartNextPage + pages > 16384) return -1;
+    if (boBytes + size > boBudget) return -1;
+    IOBufferMemoryDescriptor *md = nullptr;
+    IOMemoryDescriptor *mdAny;                               // what the DMA command and the page list are made from
+    if (umd) {                                               // a caller's memory: wired for as long as the buffer lives, pages are the caller's
+        if (umd->getLength() < size || umd->prepare() != kIOReturnSuccess) return -1;
+        mdAny = umd;
+    } else {
+        md = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | (writeCombine ? kIOMapWriteCombineCache : 0), size, 4096);
+        if (!md) return -1;
+        md->prepare();
+        memset(md->getBytesNoCopy(), 0, size);
+        mdAny = md;
+    }
+    IODMACommand *dma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 1, nullptr, 0);
+    if (!dma || dma->setMemoryDescriptor(mdAny) != kIOReturnSuccess) {
+        if (dma) dma->release();
+        if (umd) umd->complete(); else md->release();
+        return -1;
+    }
+    uint64_t *bus = static_cast<uint64_t *>(IOMalloc(sizeof(uint64_t) * pages));
+    if (!bus) {
+        dma->complete(); dma->clearMemoryDescriptor(); dma->release();
+        if (umd) umd->complete(); else md->release();
+        return -1;
+    }
+    uint32_t page = gartNextPage, n = 0;
+    UInt64 off = 0;
+    while (off < size) {
+        IODMACommand::Segment64 segs[8] = {};
+        UInt32 nseg = 8;
+        if (dma->genIOVMSegments(&off, segs, &nseg) != kIOReturnSuccess || nseg == 0) break;
+        for (UInt32 i = 0; i < nseg; i++)
+            for (uint64_t p = 0; p < segs[i].fLength / 4096 && n < pages; p++) {
+                bus[n++] = segs[i].fIOVMAddr + p * 4096;
+                if (gart) rn_gart_map_page(&gpu, &gmcLive, page++, bus[n - 1]);
+            }
+    }
+    if (n != pages) {                                        // a short mapping: give up on this buffer (the window pages it took stay unused)
+        if (gart) gartNextPage = page;
+        IOFree(bus, sizeof(uint64_t) * pages);
+        dma->complete(); dma->clearMemoryDescriptor(); dma->release();
+        if (umd) umd->complete(); else md->release();
+        return -1;
+    }
+    if (gart) rn_gart_flush(&gpu);
+    const int idx = slot;
+    if (static_cast<uint32_t>(slot) == boCount) boCount++;
+    bos[idx] = {md, dma, gart ? 0x2000000000ull + static_cast<uint64_t>(gartNextPage) * 4096 : 0, size, bus, gart, nullptr, 0, 0, false, umd};
+    if (gart) gartNextPage += pages;
+    boBytes += size;
+    return idx;
+}
+
+// A buffer in VRAM, from the device-local pool or, for `visible`, from the part of the aperture the CPU can reach. A visible buffer is cleared through the aperture; a device-local
+// one is not (nothing but the GPU can write it: rn_uapi.h).
+int RedNaviProbe::createVramBo(uint32_t size, bool visible) {
+    RNLockGuard g(boLock);
+    int slot = -1;
+    for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
+    if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+    if (!gpuLive || !bos || slot < 0 || size == 0 || size > kBoMaxBytes) return -1;
+    size = (size + 4095u) & ~4095u;
+    VramPool &pool = visible ? visPool : devPool;
+    uint64_t off = 0;
+    if (!pool.alloc(size, &off)) return -1;
+    IOMemoryDescriptor *vmd = nullptr;
+    if (visible) {
+        vmd = bar0Mem ? IODeviceMemory::withSubRange(bar0Mem, off, size) : nullptr;
+        IOMemoryMap *km = vmd ? vmd->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache) : nullptr;
+        if (!km) { if (vmd) vmd->release(); pool.release(off, size); return -1; }
+        memset(reinterpret_cast<void *>(km->getVirtualAddress()), 0, size);
+        km->release();
+    }
+    if (static_cast<uint32_t>(slot) == boCount) boCount++;
+    bos[slot] = {nullptr, nullptr, 0, size, nullptr, false, vmd, off, visible ? RN_BO_VRAM_VISIBLE : RN_BO_VRAM};
+    return slot;
+}
+
+// Surface 0 is the desktop's: RedNaviFB hands it to WindowServer, which keeps drawing into it. A program that presents uses the others (so that the desktop does not flash into its
+// frames) and the display goes back to surface 0 when it leaves. They are packed, one MB-aligned surface after the other, in the 34 MB between the scanout and the CPU-visible pool.
+uint64_t RedNaviProbe::scanoutStride() const {
+    return ((static_cast<uint64_t>(selPitch) * 4 * selMode.vactive) + 0xFFFFFull) & ~0xFFFFFull;
+}
+uint32_t RedNaviProbe::scanoutSurfaces() const {
+    const uint64_t n = 0x02200000ull / scanoutStride();
+    return n > 3 ? 3 : static_cast<uint32_t>(n);
+}
+
+// A page flip, as hubp1_program_surface_flip_and_addr does it: vsync flip type (SURFACE_FLIP_TYPE 0, the value the pipe has), the high half of the address first and then the low
+// half, which latches the pair for the next vertical update. Done when SURFACE_FLIP_PENDING is clear and the earliest address in use is the new one
+// (hubp1_is_flip_pending). The pitch, size and format of the surface are those of the mode, which is why only surfaces of the current mode exist.
+int RedNaviProbe::present(uint32_t surface, bool wait) {
+    uint32_t b2 = 0;
+    if (!fbReady || liveSwitch || surface >= scanoutSurfaces() || !ipBase(kRNHwIdDmu, &b2, 2)) return -EINVAL;
+    const uint64_t mc = kRNVramMcBase + scanoutOff(surface);
+    const uint32_t flipCtl = (b2 + 0x61b) * 4, addr = (b2 + 0x60a) * 4, addrHi = (b2 + 0x60b) * 4, earliest = (b2 + 0x624) * 4, earliestHi = (b2 + 0x625) * 4;
+    wr(flipCtl, rd(flipCtl) & ~(1u << 1));
+    wr(addrHi, static_cast<uint32_t>(mc >> 32));
+    wr(addr, static_cast<uint32_t>(mc));
+    if (surface != frontSurface) prevFront = frontSurface;
+    frontSurface = surface;
+    if (!wait) return 0;
+    for (int i = 0; i < 5000; i++) {                                         // up to 50 ms: three frames at 60 Hz
+        if (!(rd(flipCtl) & (1u << 8)) && rd(earliest) == static_cast<uint32_t>(mc) && rd(earliestHi) == static_cast<uint32_t>(mc >> 32)) return 0;
+        IODelay(10);
+    }
+    return 1;
+}
+
+// The surface HUBP0 reads now: its earliest address in use (HUBPREQ0_DCSURF_SURFACE_EARLIEST_INUSE, the register present() waits on). -1 when it is none of the scanout surfaces.
+int RedNaviProbe::scannedSurface() {
+    uint32_t b2 = 0;
+    if (!fbReady || liveSwitch || !ipBase(kRNHwIdDmu, &b2, 2)) return -1;
+    const uint64_t inUse = (static_cast<uint64_t>(rd((b2 + 0x625) * 4)) << 32) | rd((b2 + 0x624) * 4);
+    for (uint32_t i = 0; i < scanoutSurfaces(); i++) if (inUse == kRNVramMcBase + scanoutOff(i)) return static_cast<int>(i);
+    return -1;
+}
+
+int RedNaviProbe::createScanoutBo(uint32_t surface) {
+    RNLockGuard g(boLock);
+    int slot = -1;
+    for (uint32_t i = 0; i < boCount; i++) if (!bos[i].size) { slot = static_cast<int>(i); break; }
+    if (slot < 0 && boCount < kBoCap) slot = static_cast<int>(boCount);
+    const uint64_t bytes = (static_cast<uint64_t>(selPitch) * 4 * selMode.vactive + 4095) & ~4095ull;
+    if (!gpuLive || !bos || slot < 0 || !bar0Mem || !fbReady || bytes == 0 || surface >= scanoutSurfaces() || scanoutOff(surface) + bytes > bar0Mem->getLength()) return -1;
+    IOMemoryDescriptor *vmd = IODeviceMemory::withSubRange(bar0Mem, scanoutOff(surface), bytes);
+    if (!vmd) return -1;
+    if (static_cast<uint32_t>(slot) == boCount) boCount++;
+    bos[slot] = {nullptr, nullptr, 0, static_cast<uint32_t>(bytes), nullptr, false, vmd, scanoutOff(surface), RN_BO_VRAM_VISIBLE, true};
+    return slot;
+}
+
+// The MES bring-up result as ioreg properties (ioreg -rn RedNaviProbe -l -x). Out of line so that its name tables do not sit in sdmaTest's frame.
+__attribute__((noinline)) void RedNaviProbe::publishMes(const struct rn_mes_result &mr) {
+    static const char *const sn[] = {"step", "cntl", "p0_pc", "p1_pc", "kiq_active", "kiq_doorbell_ctl", "kiq_rptr", "sched_active", "ring_fence", "api_status", "hw_res_ok",
+                                     "add_ok", "q_active", "q_doorbell_ctl", "fault_status", "sched_version", "kiq_version", "sched_rptr", "sched_wptr", "mepc", "mcause",
+                                     "ring_fence_late", "p0_pc_end", "q_pipe", "q_queue"};
+    const uint32_t sv[] = {mr.step, mr.cntl, mr.p0_pc, mr.p1_pc, mr.kiq_active, mr.kiq_doorbell_ctl, mr.kiq_rptr, mr.sched_active, mr.ring_fence, mr.api_status,
+                           static_cast<uint32_t>(mr.hw_res_ok), static_cast<uint32_t>(mr.add_ok), mr.q_active, mr.q_doorbell_ctl, mr.fault_status, mr.sched_version,
+                           mr.kiq_version, mr.sched_rptr, mr.sched_wptr, mr.mepc, mr.mcause, mr.ring_fence_late, mr.p0_pc_end, mr.q_pipe, mr.q_queue};
+    rnPublish(this, "mes-start", sn, sv, sizeof(sv) / sizeof(sv[0]));
+    static const char *const vn[] = {"sched", "kiq", "bootload", "rlc_srm", "cp_stat", "cp_me_cntl", "mec_cntl", "rlc_sched", "hqd_active"};
+    const uint32_t vv[] = {mr.fw_ver0, mr.fw_ver1, mr.bootload, mr.rlc_srm, mr.cp_stat0, mr.cp_me_cntl, mr.mec_cntl, mr.rlc_sched, mr.hqd_active};
+    rnPublish(this, "mes-fw-version", vn, vv, sizeof(vv) / sizeof(vv[0]));
+    static const char *const isn[] = {"cntl", "rlc_sched", "pc0", "pc1", "act0", "act1", "db0", "db1", "mec_active", "bootload"};
+    rnPublish(this, "mes-init", isn, mr.init_state, 10);
+    static const char *const hn[] = {"pqb", "pqb_hi", "mqdb", "pqc", "dbc", "rptr", "wptr", "act", "rptr_rep", "wptr_poll"};
+    rnPublish(this, "mes-sched-hqd", hn, mr.sched_hqd, 10);
+    static const char *const fn[] = {"lo32", "hi32"};
+    rnPublish(this, "mes-fault-addr", fn, mr.fault_addr, 2);
+    static const char *const rn[] = {"d0", "d1", "d2", "d3", "rptr_w", "wptr_w", "fence", "api"};
+    rnPublish(this, "mes-ring-head", rn, mr.ring_head, 8);
+    static const char *const ktn[] = {"a_scratch", "a_pc", "b_scratch", "b_pc", "c_scratch", "c_pc"};
+    rnPublish(this, "mes-kiq-test", ktn, mr.ktest, 6);
+    static const char *const pn[] = {"cleaner", "flags"};
+    static const char *const bn[] = {"gc0", "gc1", "gc2", "gc3", "mmhub0", "mmhub1", "mmhub2", "oss0", "oss1"};
+    const uint32_t bv[] = {gpu.reg_offset[RN_GC_HWIP][0][0], gpu.reg_offset[RN_GC_HWIP][0][1], gpu.reg_offset[RN_GC_HWIP][0][2], gpu.reg_offset[RN_GC_HWIP][0][3],
+                           gpu.reg_offset[RN_MMHUB_HWIP][0][0], gpu.reg_offset[RN_MMHUB_HWIP][0][1], gpu.reg_offset[RN_MMHUB_HWIP][0][2],
+                           gpu.reg_offset[RN_OSSSYS_HWIP][0][0], gpu.reg_offset[RN_OSSSYS_HWIP][0][1]};
+    rnPublish(this, "mes-bases", bn, bv, 9);   // the register bases SET_HW_RESOURCES gave the MES
+}
+
+// The memory image of the compute queue (MQD at VRAM 0x0C022000): the dwords the firmware may save and restore the queue state through.
+void RedNaviProbe::mqdSnapshot(const char *property) {
+    static const uint32_t dw[12] = {130, 132, 136, 137, 138, 139, 143, 145, 162, 167, 182, 183};
+    static const char *nm[12] = {"active", "persist", "pq_base_lo", "pq_base_hi", "rptr", "rptr_addr_lo", "doorbell_ctl", "pq_control", "mqd_control", "eop_control", "wptr_lo", "wptr_hi"};
+    uint32_t v[12];
+    for (int i = 0; i < 12; i++) v[i] = rn_vram_rd32(&gpu, 0x0C022000ull + dw[i] * 4);
+    rnPublish(this, property, nm, v, 12);
+}
+
+void RedNaviProbe::watchStep() {
+    uint32_t d1[11], d2[8];
+    rn_compute_diag(&gpu, d1);
+    rn_compute_diag2(&gpu, d2);
+    const uint32_t cur[5] = {d2[0], d2[6], d2[1], d1[0], d1[1]};   // doorbell control, pq control, pq status, rptr, wptr
+    const bool first = watchTick == 0;
+    bool changed = first;
+    // the rptr/wptr move with the work; the control state is what must not change by itself
+    if (cur[0] != watchPrev[0] || cur[1] != watchPrev[1] || cur[2] != watchPrev[2]) changed = true;
+    {   // the PCI command register (bit 2: bus master) and status, at every change and at the start
+        const uint32_t cmd = pci->configRead16(kIOPCIConfigCommand), st = pci->configRead16(kIOPCIConfigStatus);
+        if (first || cmd != watchPciCmd) {
+            const char *pn[3] = {"tick", "command", "status"};
+            uint32_t pv[3] = {watchTick, cmd, st};
+            rnPublish(this, first ? "pci-cmd-start" : "pci-cmd-changed", pn, pv, 3);
+            watchPciCmd = cmd;
+        }
+    }
+    if (first) mqdSnapshot("queue-mqd-before");
+    if (changed && !first && watchEvents < 8 && watchEvents == 1) mqdSnapshot("queue-mqd-after");
+    if (changed && watchEvents < 8) {
+        uint32_t *e = watchLog[watchEvents++];
+        e[0] = watchTick; e[1] = cur[0]; e[2] = cur[1]; e[3] = cur[2]; e[4] = cur[3]; e[5] = cur[4]; e[6] = d1[3];
+        char names[56][16];
+        const char *np[56];
+        uint32_t vals[56];
+        for (uint32_t k = 0; k < watchEvents; k++)
+            for (int j = 0; j < 7; j++) {
+                static const char *f[7] = {"tick", "dbctl", "pqctl", "pqst", "rptr", "wptr", "cpstat"};
+                snprintf(names[k * 7 + j], 16, "e%u_%s", k, f[j]);
+                np[k * 7 + j] = names[k * 7 + j];
+                vals[k * 7 + j] = watchLog[k][j];
+            }
+        rnPublish(this, "queue-watch", np, vals, watchEvents * 7);
+    }
+    for (int i = 0; i < 5; i++) watchPrev[i] = cur[i];
+    // Timed resubmissions of the same command buffer from the kernel (10, 30 and 80 s after the test): does an idle queue still work
+    // without a user client in between? The result is read 2 s later.
+    if (watchBoA >= 0 && watchBoB >= 0 && !keepAlive) {
+        volatile uint32_t *B = static_cast<volatile uint32_t *>(bos[watchBoB].md->getBytesNoCopy());
+        static const uint32_t at[3] = {40, 120, 320};
+        for (uint32_t k = 0; k < 3; k++) {
+            if (watchTick == at[k]) {
+                B[0] = 0xDEAD0000u; B[1] = 0;
+                resubLog[k][0] = at[k];
+                uint32_t ib[48];
+                (void)ib;
+                rn_gc_safe_mode(&gpu, 1);
+                // the command buffer in buffer A is still intact; run it again with a new fence value
+                rn_compute_submit_ib(&gpu, kRNVramMcBase, computeRingOff, 4096, bos[watchBoA].gpuVa, watchIbDwords, bos[watchBoB].gpuVa + 4, 0xBEEF0000u + k, 0);
+            }
+            if (watchTick == at[k] + 8) {
+                resubLog[k][1] = B[0]; resubLog[k][2] = B[1];
+                resubLog[k][3] = d2[0]; resubLog[k][4] = d1[0]; resubLog[k][5] = d1[1]; resubLog[k][6] = d2[6];
+                rn_gc_safe_mode(&gpu, 0);
+                resubCount = k + 1;
+                const char *f[7] = {"tick", "b0", "b1", "dbctl", "rptr", "wptr", "pqctl"};
+                char names[21][16];
+                const char *np[21];
+                uint32_t vals[21];
+                for (uint32_t kk = 0; kk < resubCount; kk++)
+                    for (int j = 0; j < 7; j++) { snprintf(names[kk * 7 + j], 16, "r%u_%s", kk, f[j]); np[kk * 7 + j] = names[kk * 7 + j]; vals[kk * 7 + j] = resubLog[kk][j]; }
+                rnPublish(this, "queue-resubmit", np, vals, resubCount * 7);
+            }
+        }
+    }
+    if (keepAlive && watchBoA >= 0 && watchBoB >= 0 && watchTick >= 4 && watchTick < 440) {
+        volatile uint32_t *B = static_cast<volatile uint32_t *>(bos[watchBoB].md->getBytesNoCopy());
+        if (kaSent && B[1] == 0xCAFE0000u + kaSent) kaOk++;                       // the previous one finished
+        else if (kaSent && !kaFirstFail) { kaFirstFail = watchTick; kaDbctl = d2[0]; }
+        if (!kaFirstFail) {
+            kaSent++;
+            B[0] = 0xDEAD0000u;
+            rn_compute_submit_ib(&gpu, kRNVramMcBase, computeRingOff, 4096, bos[watchBoA].gpuVa, watchIbDwords, bos[watchBoB].gpuVa + 4, 0xCAFE0000u + kaSent, 0);
+        }
+        const char *kn[5] = {"sent", "ok", "first_fail_tick", "dbctl_at_fail", "tick"};
+        uint32_t kv[5] = {kaSent, kaOk, kaFirstFail, kaDbctl, watchTick};
+        if ((watchTick & 7) == 0 || kaFirstFail) rnPublish(this, "keepalive", kn, kv, 5);
+    }
+    watchTick++;
+    if (watchTimer && watchTick < 480) watchTimer->setTimeoutMS(250);
+}
+
+void RedNaviProbe::sdmaTest() {
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_sdma_test", &arg, sizeof(arg)) || arg != 1) { setProperty("sdma-skip", "rednavi_sdma_test is not 1"); return; }
+    uint32_t gc1 = 0;
+    if (!ipBase(kRNHwIdGc, &gc1, 1)) { setProperty("sdma-skip", "no GC base in the discovery table"); return; }
+    uint32_t boot = rd((gc1 + 0x4e82) * 4);
+    if (!(boot & 0x80000000u)) { IOLog("RedNavi: SDMA test: the RLC has not booted (BOOTLOAD_STATUS 0x%08x), skipping\n", boot); setProperty("sdma-skip", "the RLC has not booted (BOOTLOAD_STATUS bit 31 clear)"); return; }
+    // With the SMU features on, GFXOFF powers the graphics block down when it is idle and its registers read back as zero (the SDMA
+    // status did). Linux brackets register access with amdgpu_gfx_off_ctrl; here GFXOFF is simply disallowed for the test.
+    struct rn_device *adev = &gpu;                                         // the RREG32 macros expect this name
+    pci->setBusMasterEnable(true);                                         // the GPU reads and writes host memory (GART buffers, interrupt vectors)
+    // The IP bases are only known once the discovery table is parsed, which is after rn_device_init in start(): fill them in here.
+    // (They were all 0 until now, so every macro access in this test hit the wrong register.)
+    for (uint32_t i = 0; i < 4; i++) ipBase(kRNHwIdGc, &gpu.reg_offset[RN_GC_HWIP][0][i], i);
+    ipBase(kRNHwIdMp1, &gpu.reg_offset[RN_MP1_HWIP][0][0]);
+    for (uint32_t i = 0; i < 2; i++) ipBase(kRNHwIdOsssys, &gpu.reg_offset[RN_OSSSYS_HWIP][0][i], i);
+    for (uint32_t i = 0; i < 5; i++) ipBase(kRNHwIdMmhub, &gpu.reg_offset[RN_MMHUB_HWIP][0][i], i);   // SET_HW_RESOURCES hands these to the MES
+    for (uint32_t i = 0; i < 6; i++) ipBase(kRNHwIdNbif, &gpu.reg_offset[RN_NBIO_HWIP][0][i], i);
+    // After the features are enabled the SMU may be busy for a while with C2PMSG_90 at 0: wait for it (up to 10 s) and record how long.
+    {
+        const char *sn[2] = {"c2pmsg_90", "sdma_version"};
+        uint32_t sv[2] = {RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90), rd(0x1295 * 4)};
+        rnPublish(this, "sdma-start", sn, sv, 2);
+    }
+    uint32_t waitedMs = 0;
+    // Not while the SDMA is up (SDMA0_VERSION nonzero): the mailbox reads 0 from here on, and the block went dark during this wait.
+    while (rd(0x1295 * 4) == 0 && waitedMs < 10000 && RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90) == 0) { IOSleep(1); waitedMs++; }
+    {
+        const char *wn[1] = {"smu_idle_wait_ms"};
+        uint32_t wv[1] = {waitedMs};
+        rnPublish(this, "sdma-wait", wn, wv, 1);
+    }
+    uint32_t goResult = 0, goResp = 0, c66 = RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_66), c82 = RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_82), c90 = RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90);
+    uint32_t trace[6] = {rd(0x1295 * 4), 0, 0, 0, 0, 0};   // SDMA0_VERSION after: start, GetSmuVersion, DisallowGfxOff, vram writes, gfxhub, test
+    uint32_t verResult = 0, verResp = 0;
+    int ver = rn_smu13_send(&gpu, PPSMC_MSG_GetSmuVersion, 0, &verResult, &verResp, 500000);   // is the SMU still answering at all?
+    {
+        const char *sn[6] = {"c2pmsg_66", "c2pmsg_82", "c2pmsg_90", "version_rc", "version_resp", "version"};
+        uint32_t sv[6] = {c66, c82, c90, static_cast<uint32_t>(ver), verResp, verResult};
+        rnPublish(this, "sdma-smu", sn, sv, 6);
+    }
+    trace[1] = rd(0x1295 * 4);
+    int go = rn_smu13_send(&gpu, PPSMC_MSG_DisallowGfxOff, 0, &goResult, &goResp, 500000);
+    IOLog("RedNavi: SDMA test: DisallowGfxOff rc %d response 0x%x\n", go, goResp);
+    IOSleep(20);
+    trace[2] = rd(0x1295 * 4);
+    {
+        uint32_t gc0 = 0;
+        ipBase(kRNHwIdGc, &gc0, 0);
+        uint32_t dn[6] = {static_cast<uint32_t>(go), goResp, rd((gc0 + 0xda4) * 4), rd((gc1 + 0x4e6b) * 4), rd((gc0 + 0xf40) * 4), rd((gc1 + 0x4c00) * 4)};
+        const char *dnn[6] = {"gfxoff_rc", "gfxoff_resp", "grbm_status", "rlc_gpm_stat", "cp_stat", "rlc_cntl"};
+        rnPublish(this, "sdma-pre", dnn, dn, 6);
+    }
+    // VRAM offsets: the first ~8 MB hold the firmware boot framebuffer that macOS draws into, the scanout is at 0x08000000, so the
+    // engines work at 192 MB: page table 0x0C100000, default and fault pages 0x0C200000/0x0C201000, SDMA ring 0x0C000000, target 0x0C002000.
+    // The GART window: 16384 pages (64 MB) at GPU address 0x2000000000 (outside the VRAM aperture), the page table at VRAM 0x0C100000.
+    const uint64_t kGartVa = 0x2000000000ull;
+    // End of the VRAM aperture: what the VBIOS left in FB_LOCATION_TOP (16 MB units; 0x83ff on the RX 7800 XT, which is base + 16 GB - 1), not a 16 GB constant, so that a board with
+    // less memory gets its own end. The 16 GB value stays as the fallback when the register reads back something that cannot be a top for this base.
+    uint64_t fbEnd = kRNVramMcBase + 0x3FFFFFFFFull;
+    {
+        const uint32_t top = RREG32_SOC15(RN_GC, 0, regGCMC_VM_FB_LOCATION_TOP);
+        if (top >= (kRNVramMcBase >> 24) && top != 0xFFFFFFFFu && ((static_cast<uint64_t>(top) + 1) << 24) - 1 <= fbEnd) fbEnd = ((static_cast<uint64_t>(top) + 1) << 24) - 1;
+    }
+    struct rn_gmc gmc = {kRNVramMcBase, fbEnd, kGartVa, kGartVa + 16384ull * 4096 - 1, 0x0C100000, 0x0C200000, 0x0C201000};
+    
+    // Does CPU access to VRAM through MM_INDEX/MM_DATA survive the memory hub being switched on? Two probe locations, read right
+    // after writing and again 50 ms later, before and after rn_gfxhub_enable.
+    uint32_t pt[8] = {};
+    rn_vram_wr32(&gpu, 0x0C000000, 0xA1A1A1A1u); rn_vram_wr32(&gpu, 0x0C002000, 0xB2B2B2B2u);
+    pt[0] = rn_vram_rd32(&gpu, 0x0C000000); pt[1] = rn_vram_rd32(&gpu, 0x0C002000);
+    IOSleep(50);
+    pt[2] = rn_vram_rd32(&gpu, 0x0C000000); pt[3] = rn_vram_rd32(&gpu, 0x0C002000);
+    trace[3] = rd(0x1295 * 4);
+    // Proof that the 11.0.3 hub offsets are right: before we write anything, FB_LOCATION_BASE/TOP should hold what the VBIOS left (0x8000/0x83ff).
+    const uint32_t fbBefore = RREG32_SOC15(RN_GC, 0, regGCMC_VM_FB_LOCATION_BASE), fbTopBefore = RREG32_SOC15(RN_GC, 0, regGCMC_VM_FB_LOCATION_TOP);
+    rn_gart_clear(&gpu, &gmc);
+    // Opt-in (rednavi_gart_test=1): four pages of host memory, mapped into the GART before the hub is switched on.
+    uint32_t gartArg = 0;
+    const bool gartTest = PE_parse_boot_argn("rednavi_gart_test", &gartArg, sizeof(gartArg)) && gartArg == 1;
+    if (gartTest && !hostBuf) {
+        hostBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, 4 * 4096, 4096);
+        if (hostBuf) {
+            hostBuf->prepare();
+            memset(hostBuf->getBytesNoCopy(), 0, 4 * 4096);
+            hostDma = IODMACommand::withSpecification(kIODMACommandOutputHost64, 64, 0, IODMACommand::kMapped, 0, 1, nullptr, 0);
+            if (hostDma && hostDma->setMemoryDescriptor(hostBuf) == kIOReturnSuccess) {
+                IODMACommand::Segment64 seg = {};
+                UInt64 off = 0;
+                UInt32 nseg = 1;
+                if (hostDma->genIOVMSegments(&off, &seg, &nseg) == kIOReturnSuccess && nseg == 1) {
+                    hostBus = seg.fIOVMAddr;
+                    hostBusLen = static_cast<uint32_t>(seg.fLength);
+                }
+            }
+            const char *hn[5] = {"buf_ok", "dma_ok", "bus_lo", "bus_hi", "seg_len"};
+            uint32_t hv[5] = {1, hostDma != nullptr, static_cast<uint32_t>(hostBus), static_cast<uint32_t>(hostBus >> 32), hostBusLen};
+            rnPublish(this, "gart-info", hn, hv, 5);
+        }
+        for (uint32_t pg = 0; hostBus && pg < 4 && (pg + 1) * 4096u <= hostBusLen; pg++) rn_gart_map_page(&gpu, &gmc, pg, hostBus + pg * 4096ull);
+    }
+    rn_gfxhub_enable(&gpu, &gmc);
+    {   // Opt-in (rednavi_mmhub=1): mmhub_v3_0_gart_enable after the gfxhub, as gmc_v11_0_gart_enable does; before/after of its main registers go to "mmhub-gart".
+        uint32_t mm = 0;
+        if (PE_parse_boot_argn("rednavi_mmhub", &mm, sizeof(mm)) && mm == 1) {
+            uint32_t before[8], after[8], all[16];
+            rn_mmhub_state(&gpu, before);
+            rn_mmhub_enable(&gpu, &gmc);
+            rn_mmhub_state(&gpu, after);
+            for (int i = 0; i < 8; i++) { all[i] = before[i]; all[8 + i] = after[i]; }
+            static const char *mn[16] = {"b_ctx0", "b_tlb", "b_l2", "b_ptb", "b_start", "b_end", "b_fault", "b_faddr", "a_ctx0", "a_tlb", "a_l2", "a_ptb", "a_start", "a_end", "a_fault", "a_faddr"};
+            rnPublish(this, "mmhub-gart", mn, all, 16);
+        }
+    }
+    gmcLive = gmc;
+    {   // the VRAM the allocator hands out (docs/COMPAT.md, "VRAM buffers"). Device-local: above the user page-table pools (kVmTables + 7 x 16 MB) to 15.25 GB, below the PSP
+        // TMR at 15.5 GB and the discovery table at the end. CPU-visible: the free parts of the PCI aperture, between the scanout (4K fits in 34 MB from 0x08000000) and the
+        // kernel tables at 0x0C000000, and above those (the MES area and the GART table end well before 0x0D000000) up to the aperture's end.
+        bar0Mem = pci->getDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNVramBar * 4);
+        const uint64_t apLen = bar0Mem ? static_cast<uint64_t>(bar0Mem->getLength()) : 0;
+        // The pool ends 256 MB below the PSP TMR (the 7800 XT: TMR at 15.5 GB, pool end 0x3D0000000); a board without a known TMR offset keeps 768 MB free at the top.
+        const uint64_t devTop = (board && board->psp_tmr_mb ? static_cast<uint64_t>(board->psp_tmr_mb) << 20 : (static_cast<uint64_t>(vramMbytes) << 20) - 0x20000000ull) - 0x10000000ull;
+        const uint64_t devBase = kVmTables + static_cast<uint64_t>(kVmPoolTotal) * 4096;
+        if (devTop > devBase) devPool.init(devBase, devTop - devBase);
+        if (apLen >= 0x10000000ull) {
+            visPool.init(kRNCursorVramOff + kRNCursorVramSize, 0x0C000000ull - (kRNCursorVramOff + kRNCursorVramSize));
+            visPool.add(0x0D000000ull, 0x10000000ull - 0x0D000000ull);
+        }
+        IOLog("RedNavi: VRAM allocator: %llu MB device-local, %llu MB CPU-visible\n", (uint64_t)(devPool.totalPages >> 8), (uint64_t)(visPool.totalPages >> 8));
+    }
+    gpuLive = true;
+    trace[4] = rd(0x1295 * 4);
+    {   // do the GCVM writes stick? (they read 0 on a healthy Linux system too, so this may tell nothing)
+        const char *gn[10] = {"l2_cntl", "ctx0_cntl", "aperture_low", "aperture_high", "l1_tlb", "pt_base_lo", "pt_end_lo", "fb_base", "fb_base_before", "fb_top_before"};
+        uint32_t gv[10] = {RREG32_SOC15(RN_GC, 0, regGCVM_L2_CNTL), RREG32_SOC15(RN_GC, 0, regGCVM_CONTEXT0_CNTL),
+                          RREG32_SOC15(RN_GC, 0, regGCMC_VM_SYSTEM_APERTURE_LOW_ADDR), RREG32_SOC15(RN_GC, 0, regGCMC_VM_SYSTEM_APERTURE_HIGH_ADDR),
+                          RREG32_SOC15(RN_GC, 0, regGCMC_VM_MX_L1_TLB_CNTL), RREG32_SOC15(RN_GC, 0, regGCVM_CONTEXT0_PAGE_TABLE_BASE_ADDR_LO32),
+                          RREG32_SOC15(RN_GC, 0, regGCVM_CONTEXT0_PAGE_TABLE_END_ADDR_LO32), RREG32_SOC15(RN_GC, 0, regGCMC_VM_FB_LOCATION_BASE), fbBefore, fbTopBefore};
+        rnPublish(this, "gcvm-readback", gn, gv, 10);
+    }
+    rn_vram_wr32(&gpu, 0x0C000000, 0xC3C3C3C3u); rn_vram_wr32(&gpu, 0x0C002000, 0xD4D4D4D4u);
+    pt[4] = rn_vram_rd32(&gpu, 0x0C000000); pt[5] = rn_vram_rd32(&gpu, 0x0C002000);
+    IOSleep(50);
+    pt[6] = rn_vram_rd32(&gpu, 0x0C000000); pt[7] = rn_vram_rd32(&gpu, 0x0C002000);
+    {
+        const char *pn[8] = {"before_now_0", "before_now_2", "before_50ms_0", "before_50ms_2", "after_now_0", "after_now_2", "after_50ms_0", "after_50ms_2"};
+        rnPublish(this, "vram-persist", pn, pt, 8);
+    }
+    IOLog("RedNavi: SDMA test: GFXHUB enabled, starting SDMA0\n");
+    static struct rn_sdma_result res;   // static: sdmaTest runs once, and a 16 KB kernel stack cannot be widened
+    rn_sdma0_test(&gpu, kRNVramMcBase, 0x0C000000, 4096, 0x0C002000, &res);   // MC addresses, through the system aperture
+    trace[5] = rd(0x1295 * 4);
+    {   // Did the write land somewhere else (fault default pages, an offset by the FB base)? Look for it in the whole work area.
+        uint32_t hits[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu}, n = 0;
+        for (uint64_t o = 0x0C000000ull; o < 0x0C300000ull && n < 4; o += 4)
+            if (rn_vram_rd32(&gpu, o) == 0xDEADBEEFu) hits[n++] = static_cast<uint32_t>(o);
+        const char *hn[5] = {"hit0", "hit1", "hit2", "hit3", "target_after"};
+        uint32_t hv[5] = {hits[0], hits[1], hits[2], hits[3], rn_vram_rd32(&gpu, 0x0C002000)};
+        rnPublish(this, "sdma-scan", hn, hv, 5);
+    }
+    {
+        const char *tn[10] = {"start", "after_version_msg", "after_gfxoff_msg", "after_vram", "after_gfxhub", "after_test",
+                              "gc_base0", "gc_base1", "gc_base2", "macro_version"};
+        uint32_t tv[10] = {trace[0], trace[1], trace[2], trace[3], trace[4], trace[5], gpu.reg_offset[RN_GC_HWIP][0][0],
+                           gpu.reg_offset[RN_GC_HWIP][0][1], gpu.reg_offset[RN_GC_HWIP][0][2],
+                           rn_rreg32(&gpu, gpu.reg_offset[RN_GC_HWIP][0][0] + 0x35)};
+        rnPublish(this, "sdma-trace", tn, tv, 10);
+    }
+    IOLog("RedNavi: SDMA test: step %u, value 0x%08x, RPTR 0x%x WPTR 0x%x F32_CNTL 0x%08x RB_CNTL 0x%08x -> %s\n", res.step, res.value, res.rptr, res.wptr, res.f32_cntl, res.rb_cntl, res.ok ? "OK" : "FAILED");
+    const char *n[25] = {"ok", "step", "value", "pre_value", "rptr", "wptr", "f32_cntl", "rb_cntl", "fault_status", "fault_addr_lo", "fault_addr_hi", "sdma_status", "sdma_status1", "ctx_status",
+                         "version", "cntl", "power_cntl", "checksum", "freeze", "chicken", "program", "ring0", "ring3", "rptr_shadow", "wptr_shadow"};
+    uint32_t v[25] = {static_cast<uint32_t>(res.ok), res.step, res.value, res.pre_value, res.rptr, res.wptr, res.f32_cntl, res.rb_cntl, res.fault_status, res.fault_addr_lo, res.fault_addr_hi, res.sdma_status, res.sdma_status1, res.ctx_status,
+                      res.version, res.cntl, res.power_cntl, res.checksum, res.freeze, res.chicken, res.program, res.ring0, res.ring3, res.rptr_shadow, res.wptr_shadow};
+    rnPublish(this, "sdma-test", n, v, 25);
+
+    if (gartTest && hostBus) {
+        // System memory through the GART: SDMA writes a dword into the host page, and copies another one from it into VRAM.
+        volatile uint32_t *host = static_cast<volatile uint32_t *>(hostBuf->getBytesNoCopy());
+        host[0] = 0xAAAA0000u; host[1] = 0x55667788u;
+        const uint64_t vramDst = 0x0C0A0000;
+        rn_vram_wr32(&gpu, vramDst, 0);
+        const uint64_t dstMc = kRNVramMcBase + vramDst;
+        const uint32_t pkt[12] = {
+            2u, lower_32_bits(kGartVa), upper_32_bits(kGartVa), 0u, 0x11223344u,                       // WRITE_LINEAR one dword to host[0]
+            1u, 3u, 0u, lower_32_bits(kGartVa + 4), upper_32_bits(kGartVa + 4), lower_32_bits(dstMc), upper_32_bits(dstMc),   // COPY_LINEAR 4 bytes host[1] to VRAM
+        };
+        static struct rn_sdma_run_result sr;   // static: sdmaTest runs once, and a 16 KB kernel stack cannot be widened
+        rn_sdma0_run(&gpu, kRNVramMcBase, 0x0C0B0000, 4096, pkt, 12, &sr);
+        const char *gn2[12] = {"run_ok", "rptr", "wptr", "host0", "host1", "vram_dst", "fault_status", "fault_addr_lo", "fault_addr_hi", "write_ok", "copy_ok", "rptr_shadow"};
+        uint32_t gv2[12] = {static_cast<uint32_t>(sr.ok), sr.rptr, sr.wptr, host[0], host[1], rn_vram_rd32(&gpu, vramDst), sr.fault_status, sr.fault_addr_lo,
+                            sr.fault_addr_hi, host[0] == 0x11223344u, rn_vram_rd32(&gpu, vramDst) == 0x55667788u, sr.rptr_shadow};
+        rnPublish(this, "gart-test", gn2, gv2, 12);
+
+        // The hub is on: a page is mapped at run time, used, then pointed at another host page and flushed. The second write must land
+        // in the new page; a stale translation would put it in the old one. Finally the PTE is removed again.
+        {
+            volatile uint32_t *h = static_cast<volatile uint32_t *>(hostBuf->getBytesNoCopy());   // 1024 dwords per page
+            h[3 * 1024] = 0x0; h[2 * 1024 + 1] = 0x0;
+            const uint64_t va = kGartVa + 8 * 4096;
+            int f1 = rn_gart_update_page(&gpu, &gmc, 8, hostBus + 3 * 4096ull);                    // page 8 -> host page 3
+            const uint32_t pk1[5] = {2u, lower_32_bits(va), upper_32_bits(va), 0u, 0x99887766u};
+            struct rn_sdma_run_result r1, r2;
+            rn_sdma0_run(&gpu, kRNVramMcBase, 0x0C0B0000, 4096, pk1, 5, &r1);
+            const uint32_t w1 = h[3 * 1024];
+            int f2 = rn_gart_update_page(&gpu, &gmc, 8, hostBus + 2 * 4096ull);                    // page 8 -> host page 2
+            const uint32_t pk2[5] = {2u, lower_32_bits(va + 4), upper_32_bits(va + 4), 0u, 0xAABBCCDDu};
+            rn_sdma0_run(&gpu, kRNVramMcBase, 0x0C0B0000, 4096, pk2, 5, &r2);
+            const uint32_t w2 = h[2 * 1024 + 1], stale = h[3 * 1024 + 1];
+            int f3 = rn_gart_update_page(&gpu, &gmc, 8, 0);                                        // unmapped again
+            const char *dn2[10] = {"flush1", "flush2", "flush3", "first_in_page3", "second_in_page2", "second_in_old_page", "run1_ok", "run2_ok", "fault_status", "fault_addr_lo"};
+            uint32_t dv2[10] = {static_cast<uint32_t>(f1), static_cast<uint32_t>(f2), static_cast<uint32_t>(f3), w1, w2, stale,
+                                static_cast<uint32_t>(r1.ok), static_cast<uint32_t>(r2.ok), r2.fault_status, r2.fault_addr_lo};
+            rnPublish(this, "gart-dynamic", dn2, dv2, 10);
+
+            // More data on why the remapped page kept its old translation: what the page table holds after an update, whether a page that
+            // was never used before is mapped correctly after the hub is on, and a remap with a long pause before the flush.
+            const uint64_t pteBase = gmc.pt_vram_offset;
+            h[1024 + 2] = 0; h[5] = 0; h[1024 + 5] = 0;
+            rn_gart_update_page(&gpu, &gmc, 9, hostBus + 1 * 4096ull);                               // fresh page 9 -> host page 1
+            const uint32_t pteLo9 = rn_vram_rd32(&gpu, pteBase + 9 * 8), pteHi9 = rn_vram_rd32(&gpu, pteBase + 9 * 8 + 4);
+            const uint64_t va9 = kGartVa + 9 * 4096;
+            const uint32_t pk3[5] = {2u, lower_32_bits(va9 + 8), upper_32_bits(va9 + 8), 0u, 0xC0FFEE00u};
+            struct rn_sdma_run_result r3, r4;
+            rn_sdma0_run(&gpu, kRNVramMcBase, 0x0C0B0000, 4096, pk3, 5, &r3);
+            const uint32_t fresh = h[1024 + 2];                                                      // lands in host page 1 if the new mapping works
+            rn_gart_map_page(&gpu, &gmc, 9, hostBus + 0 * 4096ull);                                 // remap 9 -> host page 0, only the PTE
+            const uint32_t pteLo9b = rn_vram_rd32(&gpu, pteBase + 9 * 8);
+            IOSleep(50);
+            rn_gart_flush(&gpu);
+            IOSleep(50);
+            const uint32_t pk4[5] = {2u, lower_32_bits(va9 + 20), upper_32_bits(va9 + 20), 0u, 0xC0FFEE11u};
+            rn_sdma0_run(&gpu, kRNVramMcBase, 0x0C0B0000, 4096, pk4, 5, &r4);
+            const char *d3n[10] = {"pte9_lo", "pte9_hi", "pte9_lo_after_remap", "fresh_in_page1", "remap_in_page0", "remap_in_old_page1", "run3_ok", "run4_ok", "fault_status", "fault_addr_lo"};
+            uint32_t d3v[10] = {pteLo9, pteHi9, pteLo9b, fresh, h[5], h[1024 + 5], static_cast<uint32_t>(r3.ok), static_cast<uint32_t>(r4.ok), r4.fault_status, r4.fault_addr_lo};
+            rnPublish(this, "gart-dynamic2", d3n, d3v, 10);
+        }
+    }
+
+#ifdef RN_HAVE_GC_FW
+    // Opt-in (rednavi_gc_init=1, after the memory hub is on): the gfx_v11_0_hw_init steps RedNavi had left out, in Linux's order (rn_gfx_constants_init).
+    uint32_t gcInit = 0;
+    if (PE_parse_boot_argn("rednavi_gc_init", &gcInit, sizeof(gcInit)) && gcInit == 1) rn_gfx_constants_init(&gpu);
+    // Opt-in (rednavi_gfx_test=1, on top of rednavi_sdma_test=1, which turns the memory hub on): a first command on the graphics
+    // ring. Written from the Linux sources and not yet run on hardware.
+    uint32_t gfx = 0;
+    if (PE_parse_boot_argn("rednavi_gfx_test", &gfx, sizeof(gfx)) && gfx == 1) {
+        struct rn_cp_start pc = {kRNGcPfpStartLo, kRNGcPfpStartHi, kRNGcMeStartLo, kRNGcMeStartHi, kRNGcMecStartLo, kRNGcMecStartHi};
+        static struct rn_gfx_result gr;   // static: sdmaTest runs once, and a 16 KB kernel stack cannot be widened
+        rn_gfx_ring_test(&gpu, kRNVramMcBase, 0x0C010000, 4096, &pc, &gr);
+        const char *gn[21] = {"step", "me_cntl_before", "cp_stat_before", "me_cntl", "cp_stat", "rptr", "wptr", "scratch", "rptr_shadow", "ring0", "ok",
+                              "me_cntl_imm", "me_cntl_10ms", "rb0_cntl_rd", "rb0_base_rd", "rb0_base_hi_rd", "rb_active_rd", "max_ctx_rd",
+                              "device_id_rd", "pfp_pc_rd", "me_pc_rd"};
+        uint32_t gv[21] = {gr.step, gr.me_cntl_before, gr.cp_stat_before, gr.me_cntl, gr.cp_stat, gr.rptr, gr.wptr, gr.scratch,
+                           gr.rptr_shadow, gr.ring0, static_cast<uint32_t>(gr.ok), gr.me_cntl_imm, gr.me_cntl_10ms, gr.rb0_cntl_rd,
+                           gr.rb0_base_rd, gr.rb0_base_hi_rd, gr.rb_active_rd, gr.max_ctx_rd, gr.device_id_rd, gr.pfp_pc_rd, gr.me_pc_rd};
+        rnPublish(this, "gfx-test", gn, gv, 21);
+        const char *tn[27] = {"t0_me", "t0_stat", "t0_rptr", "t1_me", "t1_stat", "t1_rptr", "t2_me", "t2_stat", "t2_rptr", "t5_me", "t5_stat", "t5_rptr",
+                              "t10_me", "t10_stat", "t10_rptr", "t20_me", "t20_stat", "t20_rptr", "t50_me", "t50_stat", "t50_rptr",
+                              "t100_me", "t100_stat", "t100_rptr", "fault_status", "fault_addr_lo", "fault_addr_hi"};
+        uint32_t tv[27];
+        for (int i = 0; i < 8; i++) for (int j = 0; j < 3; j++) tv[i * 3 + j] = gr.trace[i][j];
+        tv[24] = gr.fault_status; tv[25] = gr.fault_addr_lo; tv[26] = gr.fault_addr_hi;
+        rnPublish(this, "gfx-trace", tn, tv, 27);
+
+        // Opt-in (rednavi_compute_test=1, after the gfx test, which sets the MEC entry points): a first command on a compute queue.
+        uint32_t comp = 0;
+        if (PE_parse_boot_argn("rednavi_compute_test", &comp, sizeof(comp)) && comp == 1) {
+            // Opt-in (rednavi_doorbell_test=1): the queue is woken by a doorbell write to BAR2 instead of by registers.
+            uint32_t dbArg = 0;
+            IOMemoryMap *doorbellMap = nullptr;
+            if (PE_parse_boot_argn("rednavi_doorbell_test", &dbArg, sizeof(dbArg)) && dbArg == 1) {
+                doorbellMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + 2 * 4);
+                if (doorbellMap) {
+                    uint32_t s2a = 0, before[3] = {};
+                    PE_parse_boot_argn("rednavi_doorbell_s2a", &s2a, sizeof(s2a));   // 1: also write the two S2A doorbell entries
+                    rn_doorbell_aperture_enable(&gpu, s2a == 1, before);
+                    rn_set_doorbell(reinterpret_cast<volatile void *>(doorbellMap->getVirtualAddress()), 6);   // mec_ring0 (3) << 1
+                    const char *bn[5] = {"length_kb", "doorbell_dword", "aper_en_before", "s2a0_before", "s2a3_before"};
+                    uint32_t bv[5] = {static_cast<uint32_t>(doorbellMap->getLength() >> 10), 6, before[0], before[1], before[2]};
+                    rnPublish(this, "doorbell-info", bn, bv, 5);
+                } else {
+                    IOLog("RedNavi: doorbell test: could not map BAR2\n");
+                }
+            }
+            static struct rn_compute_result cr;   // static: sdmaTest runs once, and a 16 KB kernel stack cannot be widened
+            uint32_t gcAwake = 0;     // rednavi_gc_awake=1: hold the RLC safe mode (the GC cannot enter GFXOFF) for the rest of the session; queues set up by hand
+            PE_parse_boot_argn("rednavi_gc_awake", &gcAwake, sizeof(gcAwake));      // are lost when the GC powers down
+            if (gcAwake == 1) rn_gc_safe_mode(&gpu, 1);
+            uint32_t mesClean = 0;    // rednavi_mes_clean=1: no hand-programmed queue at all, only the MEC running and the doorbells mapped; the MES maps the queue
+            PE_parse_boot_argn("rednavi_mes_clean", &mesClean, sizeof(mesClean));
+            if (mesClean == 1 || mesClean == 2) {
+                memset(&cr, 0, sizeof(cr));
+                rn_mec_enable(&gpu);
+            } else {
+                rn_compute_ring_test(&gpu, kRNVramMcBase, 0x0C020000, 4096, &cr);
+            }
+            const char *cn[33] = {"step", "ok", "scratch", "active_rd", "pq_control_rd", "mqd_base_rd", "rptr", "wptr", "rptr_shadow", "ring0",
+                                  "fault_status", "fault_addr_lo", "fault_addr_hi",
+                                  "t0_cntl", "t0_active", "t0_rptr", "t1_cntl", "t1_active", "t1_rptr", "t2_cntl", "t2_active", "t2_rptr",
+                                  "t5_cntl", "t5_active", "t5_rptr", "t10_cntl", "t10_active", "t10_rptr", "t20_cntl", "t20_active", "t20_rptr",
+                                  "t50_cntl", "t100_cntl"};
+            uint32_t cv[33] = {cr.step, static_cast<uint32_t>(cr.ok), cr.scratch, cr.active_rd, cr.pq_control_rd, cr.mqd_base_rd, cr.rptr, cr.wptr,
+                               cr.rptr_shadow, cr.ring0, cr.fault_status, cr.fault_addr_lo, cr.fault_addr_hi,
+                               cr.trace[0][0], cr.trace[0][1], cr.trace[0][2], cr.trace[1][0], cr.trace[1][1], cr.trace[1][2],
+                               cr.trace[2][0], cr.trace[2][1], cr.trace[2][2], cr.trace[3][0], cr.trace[3][1], cr.trace[3][2],
+                               cr.trace[4][0], cr.trace[4][1], cr.trace[4][2], cr.trace[5][0], cr.trace[5][1], cr.trace[5][2],
+                               cr.trace[6][0], cr.trace[7][0]};
+            rnPublish(this, "compute-test", cn, cv, 33);
+
+            // Opt-in (rednavi_dispatch_test=1, after the compute test, whose queue it reuses): a first shader dispatch, an s_endpgm,
+            // finished by a RELEASE_MEM fence. Written from the Linux headers, not yet run on hardware.
+            uint32_t disp = 0;
+            if (cr.ok && PE_parse_boot_argn("rednavi_dispatch_test", &disp, sizeof(disp)) && disp == 1) {
+                static struct rn_dispatch_result dr;   // static: sdmaTest runs once, and a 16 KB kernel stack cannot be widened
+                // Opt-in (rednavi_ih_test=1): an interrupt ring in VRAM, and the fence packet asks the CP for an interrupt.
+                uint32_t ihTest = 0;
+                const bool ih = PE_parse_boot_argn("rednavi_ih_test", &ihTest, sizeof(ihTest)) && ihTest == 1;
+                // Opt-in (rednavi_msi_test=1, with the IH test): the interrupt vector is delivered to the CPU as a message-signalled interrupt.
+                uint32_t msiArg = 0;
+                bool msi = false;
+                if (ih && PE_parse_boot_argn("rednavi_msi_test", &msiArg, sizeof(msiArg)) && msiArg == 1) {
+                    int types[8], chosen = -1;
+                    for (int i = 0; i < 8; i++) {
+                        int type = -1;
+                        types[i] = pci->getInterruptType(i, &type) == kIOReturnSuccess ? type : -1;   // 0x10000 PCI messaged (MSI), 1 level (legacy INTx), -1 none
+                        if (chosen < 0 && types[i] >= 0 && (types[i] & kIOInterruptTypePCIMessaged)) chosen = i;   // MSI: type 0x10000
+                    }
+                    IOWorkLoop *wl = getWorkLoop();
+                    if (chosen >= 0 && wl) {
+                        msiSrc = IOInterruptEventSource::interruptEventSource(this, &RedNaviProbe::msiHandler, pci, chosen);
+                        if (msiSrc && wl->addEventSource(msiSrc) == kIOReturnSuccess) { msiSrc->enable(); msi = true; }
+                    }
+                    const char *mn[10] = {"type0", "type1", "type2", "type3", "type4", "type5", "type6", "type7", "chosen", "enabled"};
+                    uint32_t mv[10];
+                    for (int i = 0; i < 8; i++) mv[i] = static_cast<uint32_t>(types[i]);
+                    mv[8] = static_cast<uint32_t>(chosen);
+                    mv[9] = msi;
+                    rnPublish(this, "msi-info", mn, mv, 10);
+                }
+                if (ih) rn_ih_enable(&gpu, kRNVramMcBase, 0x0C040000, 4096, 0x0C041000, msi);
+                uint32_t store = 0;
+                PE_parse_boot_argn("rednavi_dispatch_store", &store, sizeof(store));   // 1: the shader stores a dword, 0: s_endpgm only
+                uint32_t dispGart = 0;
+                const bool toHost = gartTest && hostBus && PE_parse_boot_argn("rednavi_dispatch_gart", &dispGart, sizeof(dispGart)) && dispGart == 1;
+                volatile uint32_t *hostWord = toHost ? static_cast<volatile uint32_t *>(hostBuf->getBytesNoCopy()) + 2 : nullptr;   // dword 2 of the host page
+                rn_compute_dispatch_test(&gpu, kRNVramMcBase, 0x0C020000, 0x0C030000, 0x0C031000, store == 1 ? 0x0C032000 : 0,
+                                         toHost ? kGartVa + 8 : 0, hostWord, ih ? 2 : 0, msi ? &RedNaviProbe::waitMsi : nullptr, this, &dr);
+                const char *dn[26] = {"step", "ok", "fence", "fence_before", "rptr", "wptr", "active", "scratch", "fault_status", "fault_addr_lo", "fault_addr_hi",
+                                      "t0_rptr", "t0_fence", "t1_rptr", "t1_fence", "t5_rptr", "t5_fence", "t20_rptr", "t20_fence",
+                                      "t100_rptr", "t100_fence", "t500_rptr", "t500_fence", "target", "target_before"};
+                uint32_t dv[26] = {dr.step, static_cast<uint32_t>(dr.ok), dr.fence, dr.fence_before, dr.rptr, dr.wptr, dr.active, dr.scratch,
+                                   dr.fault_status, dr.fault_addr_lo, dr.fault_addr_hi,
+                                   dr.trace[0][0], dr.trace[0][1], dr.trace[1][0], dr.trace[1][1], dr.trace[2][0], dr.trace[2][1],
+                                   dr.trace[3][0], dr.trace[3][1], dr.trace[4][0], dr.trace[4][1], dr.trace[5][0], dr.trace[5][1], dr.target, dr.target_before};
+                rnPublish(this, "dispatch-test", dn, dv, 25);
+                if (ih) {
+                    static struct rn_ih_result ir;   // static: sdmaTest runs once, and a 16 KB kernel stack cannot be widened
+                    rn_ih_read(&gpu, 0x0C040000, 0x0C041000, &ir);
+                    const char *in[23] = {"rb_cntl", "wptr_reg", "wptr_shadow", "rptr_reg", "base", "cp_int", "e0", "e1", "e2", "e3", "e4", "e5", "e6", "e7",
+                                          "f0", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "ok"};
+                    uint32_t iv[23] = {ir.rb_cntl_rd, ir.wptr_reg, ir.wptr_shadow, ir.rptr_reg, ir.base_rd, ir.cp_int_rd};
+                    for (int i = 0; i < 16; i++) iv[6 + i] = ir.entry[i];
+                    iv[22] = ir.wptr_reg != 0 || ir.wptr_shadow != 0;
+                    rnPublish(this, "ih-test", in, iv, 23);
+                    if (msi) {
+                        const char *cn2[3] = {"msi_count", "msi_last_wptr", "fence_ok"};
+                        uint32_t cv2[3] = {msiCount, msiLastWptr, static_cast<uint32_t>(dr.ok)};
+                        rnPublish(this, "msi-test", cn2, cv2, 3);
+                    }
+                }
+            }
+            // Opt-in (rednavi_mes_probe=1): read-only state of the MES (is it running?). Published as "mes-state".
+            uint32_t mesProbe = 0;
+            if (PE_parse_boot_argn("rednavi_mes_probe", &mesProbe, sizeof(mesProbe)) && mesProbe == 1) {
+                uint32_t m[15];
+                rn_mes_state(&gpu, m);
+                const char *mn[15] = {"cntl", "p0_pc", "p0_pc_10ms", "p0_mepc", "p0_mcause", "p0_mbadaddr", "p0_gp0", "p0_gp3",
+                                      "p1_pc", "p1_pc_10ms", "p1_mepc", "p1_mcause", "p1_mbadaddr", "p1_gp0", "p1_gp3"};
+                rnPublish(this, "mes-state", mn, m, 15);
+            }
+            // Opt-in (rednavi_mes_step=N, 1..5): bring up the MES in stages (docs/COMPAT.md); "mes-progress" names the stage about to run.
+            uint32_t mesStep = 0;
+            if (PE_parse_boot_argn("rednavi_mes_step", &mesStep, sizeof(mesStep)) && mesStep >= 1) {
+                static struct rn_mes_result mr;      // static: the kernel stack of sdmaTest is nearly full
+                const uint32_t start[4] = {kRNMes0StartLo, kRNMes0StartHi, kRNMes1StartLo, kRNMes1StartHi};
+                uint64_t mesBase = 0x0C400000;   // VRAM mode: above the SMU tables (0x0C300000) and well clear of the GART page table at 0x0C100000
+                gMesHostMem = nullptr; gMesHostSize = 0; gMesHostLogBase = 0;
+                {   // The MES working memory lives in host memory behind the GART, as in Linux (see gfx11.cpp); rednavi_mes_host=0 puts it in VRAM instead.
+                    uint32_t mh = 1;
+                    PE_parse_boot_argn("rednavi_mes_host", &mh, sizeof(mh));
+                    if (mh != 0) {
+                        const int hb = createHostBo(0xB0000, true);   // write-combined: the CPU's stores go to memory without waiting in a cache line the GPU would have to snoop
+                        if (hb >= 0) {
+                            gMesHostMem = static_cast<volatile uint8_t *>(bos[hb].md->getBytesNoCopy());
+                            gMesHostSize = 0xB0000;
+                            gMesHostLogBase = bos[hb].gpuVa - kRNVramMcBase;
+                            mesBase = gMesHostLogBase;
+                        }
+                    }
+                }
+                gMesBaseUsed = mesBase;
+                if (!doorbellMap) setProperty("mes-skip", "no doorbell map: rn_mes_start does nothing without it, add rednavi_doorbell_test=1 rednavi_doorbell_s2a=1");
+                rn_mes_start(&gpu, kRNVramMcBase, mesBase, &gmc, start, mesStep,
+                                 [](void *ctx, uint32_t step) {
+                                     RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
+                                     const char *pn[1] = {"about_to_run"};
+                                     uint32_t pv[1] = {step};
+                                     rnPublish(self, "mes-progress", pn, pv, 1);
+                                     IOLog("RedNavi: MES step %u\n", step);
+                                     IOSleep(100);
+                                 }, this, &mr);
+                publishMes(mr);
+                {   // Opt-in (rednavi_gfx_queue=1): the graphics queue through the MES, and a self test on it (docs/COMPAT.md, "Graphics queue")
+                    uint32_t gq = 0;
+                    if (PE_parse_boot_argn("rednavi_gfx_queue", &gq, sizeof(gq)) && gq == 1 && ((mr.q_active & 1u) || mr.add_ok)) {
+                        static struct rn_gfxq_result gr;
+                        rn_gfx_queue_map(&gpu, &gr);
+                        static const char *const gn[] = {"step", "add_status", "add_ok", "hqd_active_before", "hqd_active", "hqd_cntl", "hqd_base", "mqd_base", "doorbell_ctl", "rptr", "wptr",
+                                                         "cp_stat", "me_cntl", "scratch", "write_data", "fence", "rptr_word", "fault_status", "fault_lo", "fault_hi", "csb_dwords"};
+                        const uint32_t gv[] = {gr.step, gr.add_status, gr.add_ok, gr.hqd_active_before, gr.hqd_active, gr.hqd_cntl, gr.hqd_base, gr.mqd_base, gr.doorbell_ctl, gr.rptr, gr.wptr,
+                                               gr.cp_stat, gr.me_cntl, gr.scratch, gr.write_data, gr.fence, gr.rptr_word, gr.fault_status, gr.fault_lo, gr.fault_hi, gr.csb_dwords};
+                        rnPublish(this, "gfx-queue", gn, gv, sizeof(gv) / sizeof(gv[0]));
+                        gfxQueueOk = gr.step >= 7;
+                    }
+                }
+                if ((mr.q_active & 1u) || mr.add_ok) computeRingOff = gMesBaseUsed + 0x40000;   // the queue the MES mapped
+                if (mesClean == 1 && ((mr.q_active & 1u) || mr.add_ok)) cr.ok = 1;
+                if (mesClean == 2) {      // the MES is up (step 4): now a hand-programmed queue, to see whether it survives with the MES running
+                    rn_compute_ring_test(&gpu, kRNVramMcBase, 0x0C020000, 4096, &cr);
+                }   // lets the tests that use the queue run on the MES-mapped one
+            }
+            // Opt-in (rednavi_kiq_test=1): the way Linux runs compute queues. The queue programmed by hand above is reset by the
+            // firmware on the next doorbell after the boot-time tests; a queue mapped through the KIQ is the firmware's own.
+            uint32_t kiqArg = 0;
+            if (cr.ok && PE_parse_boot_argn("rednavi_kiq_test", &kiqArg, sizeof(kiqArg)) && kiqArg == 1) {
+                static struct rn_kiq_result kr;   // static: sdmaTest runs once, and a 16 KB kernel stack cannot be widened
+                uint32_t kiqStep = 4;
+                PE_parse_boot_argn("rednavi_kiq_step", &kiqStep, sizeof(kiqStep));
+                uint32_t kiqPipe = 3, kiqQueue = 0;
+                PE_parse_boot_argn("rednavi_kiq_pipe", &kiqPipe, sizeof(kiqPipe));
+                PE_parse_boot_argn("rednavi_kiq_queue", &kiqQueue, sizeof(kiqQueue));
+                uint32_t kiqRlc = 0;
+                PE_parse_boot_argn("rednavi_kiq_rlc", &kiqRlc, sizeof(kiqRlc));   // 1: also write RLC_CP_SCHEDULERS (hung the machine)
+                rn_kiq_map_compute(&gpu, kRNVramMcBase, 0x0C080000, 0x0C090000, kiqStep,
+                                   [](void *ctx, uint32_t step) {
+                                       // the step about to run, published first: if the machine stops here, this is the last one that said so
+                                       RedNaviProbe *self = static_cast<RedNaviProbe *>(ctx);
+                                       const char *pn[1] = {"about_to_run"};
+                                       uint32_t pv[1] = {step};
+                                       rnPublish(self, "kiq-progress", pn, pv, 1);
+                                       IOLog("RedNavi: KIQ step %u\n", step);
+                                       IOSleep(100);
+                                   }, this, kiqRlc == 1, kiqPipe, kiqQueue, &kr);
+                if (kr.ok) computeRingOff = 0x0C090000;
+                const char *kn[19] = {"step", "ok", "kiq_active", "kiq_rptr", "kiq_wptr", "map_active", "map_pq_control", "map_doorbell_ctl", "map_rptr", "map_wptr", "fault_status",
+                                      "kiq_doorbell_ctl", "kiq_pq_control", "kiq_pq_base", "kiq_pq_status", "cp_stat", "kiq_rptr_late", "ring_dw0", "ring_dw1"};
+                uint32_t kv[19] = {kr.step, static_cast<uint32_t>(kr.ok), kr.kiq_active, kr.kiq_rptr, kr.kiq_wptr, kr.map_active, kr.map_pq_control,
+                                   kr.map_doorbell_ctl, kr.map_rptr, kr.map_wptr, kr.fault_status,
+                                   kr.kiq_doorbell_ctl, kr.kiq_pq_control, kr.kiq_pq_base, kr.kiq_pq_status, kr.cp_stat, kr.kiq_rptr_late, kr.ring_dw0, kr.ring_dw1};
+                rnPublish(this, "kiq-test", kn, kv, 19);
+            }
+            // Opt-in (rednavi_bo_test=1): two buffers in host memory, a shader and its command buffer in the first, the result and the fence in
+            // the second; the command buffer is submitted through an INDIRECT_BUFFER packet and the fence is read from host memory.
+            uint32_t boArg = 0;
+            if (cr.ok && gartTest && hostBus && PE_parse_boot_argn("rednavi_bo_test", &boArg, sizeof(boArg)) && boArg == 1) {
+                const int a = createHostBo(4096), b = createHostBo(4096);
+                uint32_t r[8] = {static_cast<uint32_t>(a), static_cast<uint32_t>(b), 0, 0, 0, 0, 0, 0};
+                if (a >= 0 && b >= 0) {
+                    volatile uint32_t *A = static_cast<volatile uint32_t *>(bos[a].md->getBytesNoCopy());
+                    volatile uint32_t *B = static_cast<volatile uint32_t *>(bos[b].md->getBytesNoCopy());
+                    const uint64_t bva = bos[b].gpuVa;
+                    const uint32_t code[11] = {0xBE8000FFu, lower_32_bits(bva), 0xBE8100FFu, upper_32_bits(bva), 0x7E020280u, 0x7E0402FFu, 0x600DC0DEu,
+                                               0xDC6A0000u, 0x00000201u, 0xBC7C0000u, 0xBFB00000u};
+                    for (int i = 0; i < 64; i++) A[0x100 / 4 + i] = i < 11 ? code[i] : 0xBF9F0000u;
+                    uint32_t ib[48];
+                    const uint32_t nib = rn_build_dispatch_ib(&gpu, ib, bos[a].gpuVa + 0x100);
+                    for (uint32_t i = 0; i < nib; i++) A[i] = ib[i];
+                    B[0] = 0xDEAD0000u; B[1] = 0;
+                    const int sub = rn_compute_submit_ib(&gpu, kRNVramMcBase, computeRingOff, 4096, bos[a].gpuVa, nib, bos[b].gpuVa + 4, 0xFEEDFACEu, 0);
+                    for (int ms = 0; ms < 1500 && B[1] != 0xFEEDFACEu; ms++) IOSleep(1);
+                    r[2] = static_cast<uint32_t>(sub); r[3] = B[0]; r[4] = B[1]; r[5] = lower_32_bits(bos[a].gpuVa); r[6] = lower_32_bits(bva);
+                    r[7] = B[0] == 0x600DC0DEu && B[1] == 0xFEEDFACEu;
+                    {
+                        uint32_t h[33];
+                        rn_scan_hqds(&gpu, h);
+                        char hn[33][8];
+                        const char *hp[33];
+                        for (int i = 0; i < 32; i++) { snprintf(hn[i], 8, "%c%d", "qdrw"[i % 4], i / 4); hp[i] = hn[i]; }
+                        snprintf(hn[32], 8, "count"); hp[32] = hn[32];
+                        rnPublish(this, "hqd-scan", hp, h, 33);
+                        uint32_t md[12];
+                        rn_mes_doorbell_regs(&gpu, md);
+                        const char *mdn[12] = {"p0c1", "p0c2", "p0c3", "p0c4", "p0c5", "p0c6", "p1c1", "p1c2", "p1c3", "p1c4", "p1c5", "p1c6"};
+                        rnPublish(this, "mes-db-after", mdn, md, 12);
+                    }
+                    watchBoA = a; watchBoB = b; watchIbDwords = nib;
+                }
+                const char *bn[8] = {"bo_a", "bo_b", "submit_rc", "result", "fence", "a_va_lo", "b_va_lo", "ok"};
+                rnPublish(this, "bo-test", bn, r, 8);
+                uint32_t dg[11];
+                rn_compute_diag(&gpu, dg);
+                const char *dgn[11] = {"hqd_rptr", "hqd_wptr", "hqd_active", "cp_stat", "fault_status", "fault_addr_lo", "fault_addr_hi", "ring_wptr", "sdma_version", "grbm_status", "rlc_gpm_stat"};
+                rnPublish(this, "bo-diag", dgn, dg, 11);
+                uint32_t d2[8];
+                rn_compute_diag2(&gpu, d2);
+                const char *d2n[8] = {"doorbell_ctl", "pq_status", "range_lo", "range_hi", "aper_en", "pq_base", "pq_control", "mqd_base"};
+                rnPublish(this, "bo-diag2", d2n, d2, 8);
+            }
+            uint32_t kaArg = 0;
+            keepAlive = PE_parse_boot_argn("rednavi_keepalive", &kaArg, sizeof(kaArg)) && kaArg == 1;
+            uint32_t watchArg = 0;
+            if (cr.ok && PE_parse_boot_argn("rednavi_queue_watch", &watchArg, sizeof(watchArg)) && watchArg == 1) {
+                IOWorkLoop *wl = getWorkLoop();
+                if (wl) {
+                    watchTimer = IOTimerEventSource::timerEventSource(this, [](OSObject *o, IOTimerEventSource *) {
+                        RedNaviProbe *self = OSDynamicCast(RedNaviProbe, o);
+                        if (self) self->watchStep();
+                    });
+                    if (watchTimer && wl->addEventSource(watchTimer) == kIOReturnSuccess) watchTimer->setTimeoutMS(250);
+                }
+            }
+            if (doorbellMap && !doorbellKeep) { doorbellKeep = doorbellMap; doorbellMap = nullptr; }   // kept for later submissions (the user client)
+            if (doorbellMap) { rn_set_doorbell(nullptr, 0); doorbellMap->release(); }
+        }
+    }
+#endif
+}
+
+void RedNaviProbe::loadDmcub() {
+#ifdef RN_HAVE_DMUB_FW
+    uint32_t arg = 0;
+    if (!PE_parse_boot_argn("rednavi_dmub_load", &arg, sizeof(arg)) || arg != 1) {
+        IOLog("RedNavi: DMUB load not requested (boot-arg rednavi_dmub_load=1)\n");
+        return;
+    }
+    uint32_t mode = 0;
+    PE_parse_boot_argn("rednavi_dmub_mode", &mode, sizeof(mode));
+    uint32_t viaPsp = 0;
+    PE_parse_boot_argn("rednavi_dmub_psp", &viaPsp, sizeof(viaPsp));
+    if (viaPsp) {
+        // psp_load_non_psp_fw: stage the signed image in the 1 MB buffer and ask the sOS to load it.
+        for (uint32_t off = 0; off < kRNPspBufSize; off += 4) vramWrite(kRNPspBufVramOffset + off, 0);
+        for (uint32_t off = 0; off < kRNDmubSignedSize; off += 4) {
+            uint32_t v = 0;
+            for (uint32_t k = 0; k < 4 && off + k < kRNDmubSignedSize; k++) v |= static_cast<uint32_t>(kRNDmubSigned[off + k]) << (8 * k);
+            vramWrite(kRNPspBufVramOffset + off, v);
+        }
+        uint64_t mc = kRNVramMcBase + kRNPspBufVramOffset;
+        uint32_t args[4] = {static_cast<uint32_t>(mc), static_cast<uint32_t>(mc >> 32), kRNDmubSignedSize, kRNPspFwTypeDmub};
+        uint32_t resp[4] = {};
+        bool ok = pspSubmit(kRNPspCmdLoadIpFw, args, 4, resp, 4);
+        IOLog("RedNavi: PSP LOAD_IP_FW DMUB (%u bytes): fence %s, status = 0x%08x, fw_addr = 0x%08x%08x\n", kRNDmubSignedSize, ok ? "ok" : "missing", resp[0], resp[3], resp[2]);
+        const char *pn[4] = {"fence_ok", "status", "fw_addr_lo", "fw_addr_hi"};
+        uint32_t pv[4] = {ok, resp[0], resp[2], resp[3]};
+        rnPublish(this, "psp-load-dmub", pn, pv, 4);
+        dmcubSnapshot("dmcub-snap-after-psp");
+        if (!ok || resp[0] != 0) return;
+    }
+    uint32_t dmu = 0;
+    if (!ipBase(kRNHwIdDmu, &dmu, 2)) { IOLog("RedNavi: DMUB: no DMU base 2\n"); return; }
+    if (!vbiosCopy || vbiosCopy->getLength() != kRNDmubVbiosSize) { IOLog("RedNavi: DMUB: VBIOS size does not match the firmware header\n"); return; }
+    uint32_t regLen = static_cast<uint32_t>(regs->getLength());
+    if ((dmu + 0x21a) * 4 + 4 > regLen) { IOLog("RedNavi: DMUB: registers outside BAR\n"); return; }
+
+    auto R = [&](uint32_t dword) { return rd((dmu + dword) * 4); };
+    auto W = [&](uint32_t dword, uint32_t v) { wr((dmu + dword) * 4, v); };
+    auto U = [&](uint32_t dword, uint32_t mask, uint32_t v) { W(dword, (R(dword) & ~mask) | (v & mask)); };
+    // dword offsets from dcn_3_2_0_offset.h, all at DMU base index 2
+    const uint32_t CNTL = 0x1f6, CNTL2 = 0x200, SEC = 0x1ce, S0 = 0x1e3, S7 = 0x1ea, S14 = 0x1f1, S15 = 0x1f2;
+    const uint32_t GPINT1 = 0x1f8, RST = 0x342;
+    const uint32_t IN_BASE = 0x1d4, IN_SIZE = 0x1d5, IN_WP = 0x1d6, IN_RP = 0x1d7;
+    const uint32_t O0_BASE = 0x1d8, O0_SIZE = 0x1d9, O0_WP = 0x1da, O0_RP = 0x1db;
+    const uint32_t O1_BASE = 0x1dc, O1_SIZE = 0x1dd, O1_WP = 0x1de, O1_RP = 0x1df;
+    auto CWOFF = [](uint32_t n) { return 0x1b5 + 2 * n; };   // REGIONx_CWn_OFFSET (+1 is _HIGH)
+    auto CWBASE = [](uint32_t n) { return 0x1a5 + n; };
+    auto CWTOP = [](uint32_t n) { return 0x1ad + n; };
+    const uint32_t EN = 0x80000000u, ADDR_MASK = 0x1FFFFFFFu;
+
+    IOLog("RedNavi: DMUB: before: CNTL=0x%08x CNTL2=0x%08x SEC=0x%08x SCRATCH0=0x%08x\n", R(CNTL), R(CNTL2), R(SEC), R(S0));
+
+    uint32_t minimal = 0;                       // rednavi_dmub_min=1: after the PSP load, only release the reset
+    PE_parse_boot_argn("rednavi_dmub_min", &minimal, sizeof(minimal));
+    if (viaPsp && minimal) {
+        U(RST, 1u << 8, 0);
+        U(CNTL, (1u << 16) | (1u << 19), (1u << 16) | (1u << 19));
+        U(CNTL2, 1, 0);
+        uint32_t st = 0, ms = 0;
+        for (; ms < 3000; ms++) { st = R(S0); if ((st & 3) == 3) break; IOSleep(1); }
+        IOLog("RedNavi: DMUB minimal release: after %u ms SCRATCH0=0x%08x\n", ms, st);
+        dmcubSnapshot("dmcub-snap-end");
+        return;
+    }
+
+    // dmub_dcn32_reset: ask the running firmware to stop, then hold the DMCUB in reset.
+    bool enabled = (R(CNTL) >> 16) & 1, inReset = R(CNTL2) & 1;
+    if (enabled && !inReset) {
+        W(GPINT1, kRNDmubGpintStopFw);
+        uint32_t i = 0;
+        for (; i < 1000; i++) { if (R(S7) == kRNDmubStopResponse) break; IOSleep(1); }
+        IOLog("RedNavi: DMUB: STOP_FW response %s after %u ms (SCRATCH7=0x%08x)\n", R(S7) == kRNDmubStopResponse ? "received" : "NOT received", i, R(S7));
+        for (; i < 1000; i++) { if ((R(CNTL) >> 20) & 1) break; IOSleep(1); }
+    }
+    if (enabled) {
+        U(CNTL2, 1, 1);
+        IODelay(1);
+        U(CNTL, 1u << 16, 0);
+    }
+    RN_STEP("RedNavi: DMUB step: clearing windows CW2-CW7\n");
+    for (uint32_t n = 2; n <= 7; n++) U(CWTOP(n), EN, 0);
+    RN_STEP("RedNavi: DMUB step: clearing ring pointers\n");
+    W(IN_RP, 0); W(IN_WP, 0); W(O1_RP, 0); W(O1_WP, 0); W(O0_RP, 0); W(O0_WP, 0);
+    W(S0, 0);
+    W(GPINT1, 0);
+    RN_STEP("RedNavi: DMUB step: building the block in VRAM (zeroing %u bytes)\n", kRNDmubBlockSize);
+
+    // Build the memory block (the windows of tools/dmub_layout.py) in VRAM.
+    const uint64_t blockOff = kRNDmubBlockVramOff;
+    for (uint32_t off = 0; off < kRNDmubBlockSize; off += 4) vramWrite(blockOff + off, 0);
+    for (uint32_t off = 0; off < kRNDmubInstSize; off += 4) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < 4 && off + k < kRNDmubInstSize; k++) v |= static_cast<uint32_t>(kRNDmubInst[off + k]) << (8 * k);
+        vramWrite(blockOff + kRNDmubWin_INST_CONST_Off + off, v);
+    }
+    RN_STEP("RedNavi: DMUB step: zeroed, copying code (%u bytes)\n", kRNDmubInstSize);
+    const uint8_t *vb = static_cast<const uint8_t *>(vbiosCopy->getBytesNoCopy());
+    for (uint32_t off = 0; off < kRNDmubVbiosSize; off += 4) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < 4 && off + k < kRNDmubVbiosSize; k++) v |= static_cast<uint32_t>(vb[off + k]) << (8 * k);
+        vramWrite(blockOff + kRNDmubWin_VBIOS_Off + off, v);
+    }
+    RN_STEP("RedNavi: DMUB step: copied VBIOS, verifying code\n");
+    uint32_t bad = 0;
+    for (uint32_t off = 0; off < kRNDmubInstSize; off += 4) {
+        uint32_t v = 0;
+        for (uint32_t k = 0; k < 4 && off + k < kRNDmubInstSize; k++) v |= static_cast<uint32_t>(kRNDmubInst[off + k]) << (8 * k);
+        if (vramRead(blockOff + kRNDmubWin_INST_CONST_Off + off) != v) bad++;
+    }
+    IOLog("RedNavi: DMUB: block of %u bytes built at VRAM +0x%llx, %u mismatching code dwords\n", kRNDmubBlockSize, blockOff, bad);
+    if (bad) return;
+
+    auto addr = [&](uint32_t winOff) -> uint64_t { return mode ? blockOff + winOff : kRNVramMcBase + blockOff + winOff; };
+    auto window = [&](uint32_t n, uint64_t offset, uint32_t base, uint32_t top) {
+        W(CWOFF(n), static_cast<uint32_t>(offset));
+        W(CWOFF(n) + 1, static_cast<uint32_t>(offset >> 32));
+        W(CWBASE(n), base & ADDR_MASK);
+        W(CWTOP(n), (top & ADDR_MASK) | EN);
+    };
+
+    // dmub_dcn32_backdoor_load: code and stack windows, addressed as VRAM offsets (fb_base removed).
+    if (!viaPsp) {
+    U(SEC, 1u << 16, 1u << 16);                 // DMCUB_SEC_RESET = 1
+    U(CNTL, 1u << 16, 0);
+    window(0, blockOff + kRNDmubWin_INST_CONST_Off, kRNDmubCw0Base, kRNDmubCw0Base + kRNDmubWin_INST_CONST_Size - 1);
+    window(1, blockOff + kRNDmubWin_STACK_Off, kRNDmubCw1Base, kRNDmubCw1Base + kRNDmubWin_STACK_Size - 1);
+    U(SEC, (1u << 16) | (0xFFu << 8), 0x20u << 8);   // DMCUB_SEC_RESET = 0, DMCUB_MEM_UNIT_ID = 0x20
+    }
+
+    RN_STEP("RedNavi: DMUB step: block verified, programming windows\n");
+    // dmub_dcn32_enable_dmub_boot_options and setup_windows: VBIOS, mailbox, trace, firmware state.
+    W(S14, 0);
+    window(3, addr(kRNDmubWin_VBIOS_Off), kRNDmubCw3Base, kRNDmubCw3Base + kRNDmubWin_VBIOS_Size);
+    window(4, addr(kRNDmubWin_MAILBOX_Off), kRNDmubCw4Base, kRNDmubCw4Base + kRNDmubWin_MAILBOX_Size);
+    window(5, addr(kRNDmubWin_TRACEBUFF_Off), kRNDmubCw5Base, kRNDmubCw5Base + kRNDmubWin_TRACEBUFF_Size);
+    uint64_t t = addr(kRNDmubWin_TRACEBUFF_Off);   // REGION5 aliases the trace buffer
+    W(0x198, static_cast<uint32_t>(t));
+    W(0x199, static_cast<uint32_t>(t >> 32));
+    W(0x1a2, ((kRNDmubWin_TRACEBUFF_Size - 1) & ADDR_MASK) | EN);
+    window(6, addr(kRNDmubWin_FW_STATE_Off), kRNDmubCw6Base, kRNDmubCw6Base + kRNDmubWin_FW_STATE_Size);
+    W(O0_BASE, kRNDmubRegion5Base + kRNDmubTraceEntryOff);
+    W(O0_SIZE, kRNDmubWin_TRACEBUFF_Size - kRNDmubTraceEntryOff);
+    W(IN_BASE, kRNDmubCw4Base);
+    W(IN_SIZE, kRNDmubRbSize);
+    W(O1_BASE, kRNDmubCw4Base + kRNDmubRbSize);
+    W(O1_SIZE, kRNDmubRbSize);
+
+    RN_STEP("RedNavi: DMUB step: windows set, releasing reset\n");
+    // dmub_dcn32_reset_release
+    U(RST, 1u << 8, 0);                         // DMUIF_SOFT_RESET = 0
+    W(S15, 0);
+    U(CNTL, (1u << 16) | (1u << 19), (1u << 16) | (1u << 19));   // DMCUB_ENABLE, DMCUB_TRACEPORT_EN
+    U(CNTL2, 1, 0);                             // DMCUB_SOFT_RESET = 0
+
+    uint32_t st = 0, ms = 0;
+    for (; ms < 3000; ms++) { st = R(S0); if ((st & 3) == 3) break; IOSleep(1); }
+    IOLog("RedNavi: DMUB: after %u ms SCRATCH0=0x%08x (bit0 dal_fw, bit1 mailbox_rdy) CNTL=0x%08x CNTL2=0x%08x SEC=0x%08x\n", ms, st, R(CNTL), R(CNTL2), R(SEC));
+    if ((st & 3) == 3) {
+        dmubUp = true; dmubDmu = dmu; dmubMailbox = blockOff + kRNDmubWin_MAILBOX_Off;
+        uint32_t cmdArg = 0;
+        PE_parse_boot_argn("rednavi_dmub_cmd", &cmdArg, sizeof(cmdArg));
+        if (cmdArg == 1) {
+            // dmub_srv_fb_cmd_queue + dmub_srv_fb_cmd_execute: copy the command into the ring at the
+            // write pointer, then move the write pointer; the firmware advances the read pointer.
+            uint32_t wp = R(IN_WP), slot = wp % kRNDmubRbSize;
+            uint64_t slotAddr = blockOff + kRNDmubWin_MAILBOX_Off + slot;
+            for (uint32_t i = 0; i < 64; i += 4) vramWrite(slotAddr + i, 0);
+            vramWrite(slotAddr, 6u | (14u << 24));    // header: type QUERY_FEATURE_CAPS (6), payload 14 bytes
+            uint32_t newWp = (wp + 64) % kRNDmubRbSize;
+            W(IN_WP, newWp);
+            uint32_t rp = 0, waited = 0;
+            for (; waited < 1000; waited++) { rp = R(IN_RP); if (rp == newWp) break; IOSleep(1); }
+            uint32_t reply[5];
+            for (uint32_t i = 0; i < 5; i++) reply[i] = vramRead(slotAddr + i * 4);
+            IOLog("RedNavi: DMUB cmd QUERY_FEATURE_CAPS: wptr 0x%x -> 0x%x, rptr 0x%x after %u ms, slot %08x %08x %08x %08x %08x\n", wp, newWp, rp, waited, reply[0], reply[1], reply[2], reply[3], reply[4]);
+            const char *cn[9] = {"rptr_reached", "wptr", "rptr", "slot0", "slot1", "slot2", "slot3", "slot4", "outbox1_wptr"};
+            uint32_t cv[9] = {rp == newWp, newWp, rp, reply[0], reply[1], reply[2], reply[3], reply[4], R(O1_WP)};
+            rnPublish(this, "dmub-cmd", cn, cv, 9);
+        }
+    }
+    const char *names[12] = {"scratch0", "scratch1", "scratch2", "cntl", "cntl2", "inbox_wptr", "inbox_rptr", "mode", "sec_cntl", "fault_addr", "timer", "scratch14"};
+    uint32_t vals[12] = {st, R(0x1e4), R(0x1e5), R(CNTL), R(CNTL2), R(IN_WP), R(IN_RP), mode, R(SEC), R(0x1fa), R(0x1fd), R(S14)};
+    rnPublish(this, "dmub-load", names, vals, 12);
+    dmcubSnapshot("dmcub-snap-end");
+#else
+    IOLog("RedNavi: built without dmub_fw.h, DMUB load not available\n");
+#endif
+}
+
+bool RedNaviProbe::start(IOService *provider) {
+    if (!IOService::start(provider)) return false;
+    pci = OSDynamicCast(IOPCIDevice, provider);
+    if (!pci) return false;
+
+    modeLock = IOLockAlloc();
+    boLock = IOLockAlloc();
+    bos = static_cast<RNBo *>(IOMalloc(sizeof(RNBo) * kBoCap));
+    if (!bos) return false;
+    memset(bos, 0, sizeof(RNBo) * kBoCap);
+    { uint32_t mb = 0; if (PE_parse_boot_argn("rednavi_bo_budget_mb", &mb, sizeof(mb)) && mb >= 16 && mb <= 8192) boBudget = static_cast<uint64_t>(mb) << 20; }
+    queueLock = IOLockAlloc();
+    { uint32_t v = 0; if (PE_parse_boot_argn("rednavi_hang_ms", &v, sizeof(v)) && v >= 100 && v <= 9000) hangMs = v; }
+    rn_compute_lock_init();
+    pci->setMemoryEnable(true);
+    dumpPci();
+    enableAtomicOps();
+
+    regs = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNRegBar * 4);
+    if (!regs) {
+        IOLog("RedNavi: could not map register BAR%u\n", kRNRegBar);
+        return false;
+    }
+    IOLog("RedNavi: registers mapped, %llu KB\n", (uint64_t)regs->getLength() >> 10);
+    rn_device_init(&gpu, "RedNavi", reinterpret_cast<volatile void *>(regs->getVirtualAddress()), regs->getLength());
+    for (uint32_t i = 0; i < 4; i++) ipBase(kRNHwIdGc, &gpu.reg_offset[RN_GC_HWIP][0][i], i);
+    ipBase(kRNHwIdMp1, &gpu.reg_offset[RN_MP1_HWIP][0][0]);
+
+    // The card is looked up once in the ASIC table (RedNavi/asic.cpp) by the versions in its IP discovery table and its PCI device ID.
+    // Anything that is not in the table (the RX 7600, 1002:7480, for example) only gets the table and the VBIOS dumped: every register
+    // number and firmware below belongs to the ASICs of the table, and nothing here has been checked on another die.
+    dumpDiscovery();
+    uint16_t pciDevice = pci->configRead16(kIOPCIConfigDeviceID);
+    // The memory size picks the board among boards that share a device ID (the RX 7800 XT and the RX 7700 XT are both 1002:747E): the register says 16368 MB on the
+    // first and about 12272 MB on the second. A card whose size matches no board of its ID is not in the table.
+    asic = disc ? rn_asic_lookup(static_cast<const uint8_t *>(disc->getBytesNoCopy()), disc->getLength(), pciDevice, &board, vramMbytes) : nullptr;
+    if (!asic) board = nullptr;
+    if (asic) rn_gc_select(asic->gc);                 // the GC register offsets of this ASIC's GC version (gc_regs.h)
+    publishAsic();
+    if (!asic) {
+        IOLog("RedNavi: device 0x%04x with %u MB of VRAM is not in the ASIC table, read-only: IP discovery and VBIOS only\n", pciDevice, vramMbytes);
+        dumpVbios();
+        registerService();
+        return true;
+    }
+    // System Information reads the GPU name and VRAM size from these properties of the PCI node. Published for every known board, before the read-only and
+    // RX 7600 ladder paths return: on the RX 7600 they were never set and System Information showed the 7 MB of the firmware framebuffer and no chipset.
+    {
+        uint32_t vramMb = board->vram_mb;
+        OSData *m = OSData::withBytes(board->model, static_cast<unsigned int>(strlen(board->model) + 1));
+        OSData *v = OSData::withBytes(&vramMb, sizeof(vramMb));
+        if (m) { pci->setProperty("model", m); m->release(); }
+        if (v) { pci->setProperty("VRAM,totalMB", v); v->release(); }
+    }
+
+    if (strcmp(asic->name, RN_FW_ASIC) != 0) {      // the firmware headers compiled into this build are those of another die
+        IOLog("RedNavi: this build carries the firmware of %s, the card is a %s: no write stages\n", RN_FW_ASIC, asic->name);
+        setProperty("fw-die-mismatch", asic->name);
+        dumpVbios();
+        registerService();
+        return true;
+    }
+    uint32_t ladder = 0;
+    if (!board->write_ok && asic == &kRNAsicNavi33 && PE_parse_boot_argn("rednavi_ladder33", &ladder, sizeof(ladder)) && (ladder >= 1 && ladder <= 4)) {
+        runLadder33(ladder);     // rung 1 of the RX 7600 bring-up: PSP and SMU only; rung 2 adds the GC firmware and the RLC autoload. No display block is read or written
+        registerService();
+        return true;
+    }
+    if (!board->write_ok) {      // a board known from a Linux capture: named and published, but the constants below are those of another board
+        IOLog("RedNavi: %s (%s) is in the ASIC table without write stages: read-only, IP discovery and VBIOS only\n", board->model, asic->name);
+        dumpVbios();
+        registerService();
+        return true;
+    }
+
+    dumpVbios();
+    dumpRegs(kRNMailboxRegs, sizeof(kRNMailboxRegs) / sizeof(kRNMailboxRegs[0]), "mailbox-regs");
+    if (asic == &kRNAsicNavi33) dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");
+    else dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
+    dumpRegs(kRNDmcubRegs, sizeof(kRNDmcubRegs) / sizeof(kRNDmcubRegs[0]), "dmcub-regs");
+    dumpRegs(kRNHpdRegs, sizeof(kRNHpdRegs) / sizeof(kRNHpdRegs[0]), "hpd-regs");
+    smuProbe("smu-info-early", false);   // registers only, before any stage that writes to the card
+    dmcubSnapshot("dmcub-snap-boot");
+    loadPspChain();
+    if (createPspRing()) {
+        sendPspBootCfgGet();
+        sendPspLoadToc();
+        sendPspSetupTmr();
+        loadSmuFw();
+        loadGcFw();
+    }
+    loadDmcub();
+    dpInit();
+    probeAux();
+    selectMode();
+    dpTrain();
+    dcnReplay();
+    dcnDump();
+    smuProbe("smu-info", true);          // messages, once the PSP and the display are up
+    {
+        struct rn_device *adev = &gpu;
+        const char *hn[3] = {"c2pmsg_90", "sdma_version", "ms_uptime"};
+        uint32_t hv[3] = {RREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_90), rd(0x1295 * 4), 0};
+        rnPublish(this, "after-smu-probe", hn, hv, 3);
+    }
+    sdmaTest();
+    publishFramebuffer();
+    registerService();
+    return true;
+}
+
+// First rung of the RX 7600 (Navi 33) bring-up, opt-in with rednavi_ladder33=1 on top of the stage boot-args (rednavi_psp_load, rednavi_psp_ring, rednavi_psp_cmd, rednavi_psp_toc,
+// rednavi_psp_tmr=2, rednavi_smu_load, rednavi_smu). It is the start() sequence of the verified boards cut after the SMU: no DCN register is read or written (the display of the tester is on
+// another GPU, so the display blocks of this card are gated and reading them hangs it), and no GC, SDMA, MES or compute stage runs. Every step is written to the NVRAM variable
+// rednavi-trace first, so after a hang and a power cycle `nvram rednavi-trace` names the last step reached. Nothing here has run on a Navi 33: it is the Navi 32 sequence with the row's
+// TMR offset and the 13.0.7 firmware (docs/NAVI33_LADDER.md).
+void RedNaviProbe::runLadder33(uint32_t rung) {
+    IOLog("RedNavi: Navi 33 ladder, rung %u: %s\n", rung, rung == 4 ? "PSP, SMU, GC firmware, GFXHUB, SDMA0, the graphics and compute ring tests and the MES" : rung == 3 ? "PSP, SMU, GC firmware, GFXHUB and an SDMA0 write test" : rung == 2 ? "PSP, SMU, GC firmware and RLC autoload" : "PSP and SMU only");
+    setProperty("ladder33", rung == 4 ? "rung4-start" : rung == 3 ? "rung3-start" : rung == 2 ? "rung2-start" : "rung1-start");
+    trace("ladder33: vbios");
+    dumpVbios();
+    trace("ladder33: mailbox-regs");
+    dumpRegs(kRNMailboxRegs, sizeof(kRNMailboxRegs) / sizeof(kRNMailboxRegs[0]), "mailbox-regs");
+    trace("ladder33: mmhub-regs");
+    if (asic == &kRNAsicNavi33) dumpRegs(kRNMmhubRegs302, sizeof(kRNMmhubRegs302) / sizeof(kRNMmhubRegs302[0]), "mmhub-regs");
+    else dumpRegs(kRNMmhubRegs, sizeof(kRNMmhubRegs) / sizeof(kRNMmhubRegs[0]), "mmhub-regs");
+    trace("ladder33: smu-info-early");
+    smuProbe("smu-info-early", false);
+    trace("ladder33: psp chain");
+    loadPspChain();
+    trace("ladder33: psp ring");
+    if (createPspRing()) {
+        trace("ladder33: psp boot cfg");
+        sendPspBootCfgGet();
+        trace("ladder33: psp toc");
+        sendPspLoadToc();
+        trace("ladder33: psp tmr");
+        sendPspSetupTmr();
+        trace("ladder33: smu firmware");
+        loadSmuFw();
+        if (rung >= 2) {
+            // Rung 2 (opt-in with rednavi_ladder33=2, rednavi_gc_load=1 and rednavi_smu_enable=1, a build with the gc_11_0_2 firmware headers): the GC firmware goes in through the PSP and
+            // the RLC autoload is asked for, then the SMU features are enabled (the RLC boot waits for them on the 7800 XT) and the GC is only read: CP_STAT, RLC_RLCS_BOOTLOAD_STATUS, SDMA0_VERSION.
+            // No SDMA, MES, ring or memory hub register is written. Not run on a Navi 33 yet.
+            trace("ladder33: gc firmware");
+            loadGcFw();
+            trace("ladder33: smu messages");
+            smuProbe("smu-info", true);
+            trace("ladder33: gc status");
+            OSDictionary *gs = OSDictionary::withCapacity(16);
+            if (gs) { gcStatus(gs, "", 3000); setProperty("gc-status-late", gs); gs->release(); }
+            setProperty("ladder33", "rung2-done");
+            if (rung >= 3) {
+                // Rung 4 (rednavi_ladder33=4) is rung 3 with the later stages that sdmaTest() chains on their own boot-args: rednavi_gc_init, rednavi_gfx_test, rednavi_compute_test,
+                // rednavi_gc_awake, rednavi_mes_clean and rednavi_mes_step=5 (the 7800 XT order). "ladder33-args" publishes what the kernel parsed of them, so a typo in a name shows up as unset.
+                {
+                    static const char *const an[] = {"sdma_test", "gc_init", "gfx_test", "compute_test", "gc_awake", "mes_clean", "mes_step", "mmhub", "mes_host"};
+                    static const char *const bn[] = {"rednavi_sdma_test", "rednavi_gc_init", "rednavi_gfx_test", "rednavi_compute_test", "rednavi_gc_awake", "rednavi_mes_clean", "rednavi_mes_step", "rednavi_mmhub", "rednavi_mes_host"};
+                    uint32_t av[9];
+                    for (int i = 0; i < 9; i++) { uint32_t x = 0; av[i] = PE_parse_boot_argn(bn[i], &x, sizeof(x)) ? x : 0xffffffffu; }   // 0xffffffff: not set
+                    rnPublish(this, "ladder33-args", an, av, 9);
+                }
+                // Rung 3 (rednavi_ladder33=3 and rednavi_sdma_test=1): sdmaTest() as on the 7800 XT, without the MMHUB stage (rednavi_mmhub must stay unset: its register table is that of MMHUB 3.0.0,
+                // the Navi 33 one is MMHUB 3.0.2, kRNMmhubRegs302): the GC memory hub (GFXHUB) is switched on with the 11.0.0 offsets, SDMA0 gets a ring in VRAM and writes a magic value that the CPU reads.
+                // The device-local VRAM pool now ends 256 MB below the PSP TMR of the board (7.69 GB on the RX 7600).
+                trace("ladder33: sdma test");
+                sdmaTest();
+                setProperty("ladder33", getProperty("sdma-skip") ? "rung3-skipped: see sdma-skip" : rung == 4 ? "rung4-done" : "rung3-done");
+            }
+        } else {
+            trace("ladder33: smu messages");
+            smuProbe("smu-info", true);
+            setProperty("ladder33", "rung1-done");
+        }
+    } else {
+        setProperty("ladder33", "rung1-stopped: no PSP ring");
+    }
+    trace("ladder33: done");
+}
+
+void RedNaviProbe::stop(IOService *provider) {
+    if (modeLock) { IOLockFree(modeLock); modeLock = nullptr; }
+    rn_compute_lock_free();
+    if (disc) { disc->release(); disc = nullptr; }
+    if (vbiosCopy) { vbiosCopy->release(); vbiosCopy = nullptr; }
+    if (watchTimer) { watchTimer->cancelTimeout(); if (getWorkLoop()) getWorkLoop()->removeEventSource(watchTimer); watchTimer->release(); watchTimer = nullptr; }
+    if (msiSrc) { msiSrc->disable(); if (getWorkLoop()) getWorkLoop()->removeEventSource(msiSrc); msiSrc->release(); msiSrc = nullptr; }
+    for (uint32_t i = 0; bos && i < boCount; i++) {
+        if (bos[i].dma) { bos[i].dma->complete(); bos[i].dma->clearMemoryDescriptor(); bos[i].dma->release(); }
+        if (bos[i].md) bos[i].md->release();
+        if (bos[i].umd) { bos[i].umd->complete(); bos[i].umd->release(); }
+        if (bos[i].vmd) bos[i].vmd->release();
+        if (bos[i].bus) IOFree(bos[i].bus, sizeof(uint64_t) * (bos[i].size / 4096));
+    }
+    boCount = 0;
+    if (bos) { IOFree(bos, sizeof(RNBo) * kBoCap); bos = nullptr; }
+    if (boLock) { IOLockFree(boLock); boLock = nullptr; }
+    if (queueLock) { IOLockFree(queueLock); queueLock = nullptr; }
+    if (doorbellKeep) { rn_set_doorbell(nullptr, 0); doorbellKeep->release(); doorbellKeep = nullptr; }
+    if (hostDma) { hostDma->complete(); hostDma->clearMemoryDescriptor(); hostDma->release(); hostDma = nullptr; }
+    if (hostBuf) { hostBuf->release(); hostBuf = nullptr; }
+    if (regs) { regs->release(); regs = nullptr; }
+    IOService::stop(provider);
+}
