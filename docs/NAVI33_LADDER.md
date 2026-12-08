@@ -28,6 +28,8 @@ Not checked: that the PSP chain load of the 13.0.7 bootloader takes the same reg
 
 ## Build
 
+This fork automates the fetch, header generation, host tests and build in `scripts/build_navi33.sh`
+(`sh scripts/build_navi33.sh`, output in `build/Release-navi33/`); the manual steps are below.
 The firmware is fetched from linux-firmware and turned into headers outside the repository tree, so the 7800 XT build is not touched:
 
 ```
