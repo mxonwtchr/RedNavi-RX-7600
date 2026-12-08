@@ -70,16 +70,25 @@ if [ ! -d "$root/MacKernelSDK" ]; then
     (cd "$root" && sh scripts/bootstrap.sh)
 fi
 
-if [ "$fetch" = 1 ] && { [ ! -f "$fw/psp_fw.h" ] || [ ! -f "$fw/smu_fw.h" ] || [ ! -f "$fw/gc_fw.h" ]; }; then
+need=0
+for h in psp_fw.h smu_fw.h gc_fw.h; do
+    [ -f "$fw/$h" ] || need=1
+done
+if [ -n "$vbios" ] && [ ! -f "$fw/dmub_fw.h" ]; then
+    need=1                                  # the display firmware was asked for but is not generated yet
+fi
+
+if [ "$need" = 1 ]; then
+    if [ "$fetch" = 0 ]; then
+        echo "firmware headers missing in $fw and --no-fetch was given" >&2
+        exit 1
+    fi
     command -v python3 >/dev/null 2>&1 || { echo "python3 not found (needed for the firmware headers)" >&2; exit 1; }
     set -- --out "$fw"
     if [ -n "$vbios" ]; then
         set -- "$@" --vbios-size "$vbios"
     fi
     python3 "$root/scripts/fetch_navi33_firmware.py" "$@"
-elif [ ! -f "$fw/psp_fw.h" ] || [ ! -f "$fw/smu_fw.h" ] || [ ! -f "$fw/gc_fw.h" ]; then
-    echo "firmware headers missing in $fw and --no-fetch was given" >&2
-    exit 1
 fi
 
 [ -f "$fw/dmub_fw.h" ] || echo "note: $fw/dmub_fw.h is absent; display stages are compiled out (pass --vbios-size to add it)"
