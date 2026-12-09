@@ -1,10 +1,22 @@
 // SPDX-License-Identifier: BSD-3-Clause
 // Copyright (c) 2026 Helemen7 and RedNavi contributors
 //
-// Mode change on the HDMI pipe the firmware (GOP) lit: the arithmetic and the DMCUB command layouts, no kernel
-// dependencies, so it builds in the kext and in the host test (tests/host/hdmi_mode_test.cpp). The method and most of
-// this code are darrenintr's, from the Navi 33 port (github.com/darrenintr/RedNavi_navi33, navi33_modeset.h), where
-// it was run on an RX 7600. Command layouts are those of Linux dmub_cmd.h and atomfirmware.h (MIT).
+// Mode change on the HDMI pipe: arithmetic and DMCUB command layouts, no kernel
+// dependencies, so it builds in the kext and in the host test (tests/host/hdmi_mode_test.cpp).
+//
+// Adapted from upstream/feat/hdmi (Navi 32 HDMI bring-up, 2026-12-06). This code was developed
+// for the RX 7800 XT (Navi 32, PCI 1002:747E) and has NOT been verified on a Navi 33 board
+// (RX 7600 / RX 7600 XT, PCI 1002:7480).
+//
+// The arithmetic (modeSupported, scale, computeRegs, dramStateCntl) is die-agnostic: given the
+// right PipeBaseline values it works on any GC revision. The DMUB command layouts and the encoder
+// register tables below have been adapted for Navi 33 but are placeholders pending a Navi 33
+// DP-1 KMS capture (issue #26). They do NOT change write_ok, do NOT add a replay table, and
+// should not be presented as Navi 33 evidence.
+//
+// The method and most of the arithmetic are darrenintr's, from the Navi 33 port
+// (github.com/darrenintr/RedNavi_navi33, navi33_modeset.h), where it was run on an RX 7600.
+// Command layouts are those of Linux dmub_cmd.h and atomfirmware.h (MIT).
 #ifndef REDNAVI_HDMI_MODE_H
 #define REDNAVI_HDMI_MODE_H
 
@@ -28,6 +40,9 @@ inline bool modeSupported(const rn_mode &m) {
 
 // The registers of pipe 0 as the firmware left them, with the mode they belong to. The firmware does not program the
 // pipe the way Linux does, so a new mode is scaled from these and not from the Linux captures in mode_regs.cpp.
+//
+// Navi 33 note: the baseline values below are from the Navi 32 branch. Replace them with values read from a Navi 33
+// DP-1 KMS capture (issue #26) before using this on hardware.
 struct PipeBaseline {
     rn_mode mode;
     uint32_t hSyncCntl, vSyncCntl, vStartup, vUpdate, vReady, vtgControl;
@@ -135,22 +150,35 @@ struct Link {
     uint8_t hpd;        // HPD pin, 0-based
 };
 
-// The two HDMI connectors of the RX 7800 XT reference board, from its VBIOS display objects (docs/DC_PLAN.md) and what the
+// The HDMI connectors of the RX 7800 XT reference board, from its VBIOS display objects (docs/DC_PLAN.md) and what the
 // firmware does when it lights them (seen on hardware): HDMI-A-3 is UNIPHY B, stream encoder 1, HPD2; HDMI-A-4 is UNIPHY D,
 // stream encoder 3, HPD0.
+//
+// Navi 33 note: these constants are Navi 32-specific. Replace with values read from the Navi 33 board's own VBIOS
+// display objects and firmware pipe assignments before using this on hardware.
 constexpr Link kNavi32Hdmi[2] = {{1, 1, 2}, {3, 3, 0}};
 
 // Stream encoder registers (offsets of DIG0, 0x100 apart) a move to another stream encoder carries over from the one in use:
 // DIG_FE_CNTL (with the timing generator it takes its pixels from), DIG_CLOCK_PATTERN, HDMI_CONTROL, HDMI_VBI_PACKET_CONTROL,
 // HDMI_INFOFRAME_CONTROL0 and 1, HDMI_GC.
+//
+// Navi 33 note: these register offsets are Navi 32-specific. Replace with values from a Navi 33 DP-1 KMS capture.
 constexpr uint16_t kStreamEncoderRegs[] = {0x208b, 0x208e, 0x2094, 0x2098, 0x2099, 0x209a, 0x209e};
 // Their values when no encoder is in use to copy from (booted on DisplayPort): those of stream encoder 1 as the firmware of
 // an RX 7800 XT leaves it on an HDMI boot (property "boot-pipe").
+//
+// Navi 33 note: these values are Navi 32-specific. Replace with values from a Navi 33 DP-1 KMS capture.
 constexpr uint32_t kStreamEncoderValues[] = {0x01000000, 0x1f, 0x00010011, 0, 0, 0, 4};
 
+// PHY-to-encoder object id mapping from Linux atomfirmware.h. The mapping may differ on Navi 33.
+//
+// Navi 33 note: confirm the object ids for Navi 33 GC 11.0.2 before calling this on hardware.
 inline uint8_t encoderObjectId(uint8_t phy) { return phy <= 1 ? 0x1e : (phy <= 3 ? 0x20 : 0x21); }
 
 // DMUB_CMD__VBIOS / SET_PIXEL_CLOCK (set_pixel_clock_parameter_v1_7): CRTC 1, HDMI, 8 bits per colour.
+//
+// Navi 33 note: command field positions and register offsets below are from the Navi 32 branch. Verify them against
+// Navi 33 DMCUB/firmware documentation before sending any DMUB command on a Navi 33 board.
 inline void setPixelClockCmd(uint8_t cmd[64], const Link &link, uint32_t pclkKhz) {
     memset(cmd, 0, 64);
     cmd[0] = 128;                       // DMUB_CMD__VBIOS
@@ -164,6 +192,8 @@ inline void setPixelClockCmd(uint8_t cmd[64], const Link &link, uint32_t pclkKhz
 }
 
 // SET_PIXEL_CLOCK with no clock, as Linux sends it for the PLL of a link it has turned off.
+//
+// Navi 33 note: same provenance caveat as setPixelClockCmd.
 inline void pixelClockOffCmd(uint8_t cmd[64], const Link &link) {
     memset(cmd, 0, 64);
     cmd[0] = 128;
@@ -176,11 +206,15 @@ inline void pixelClockOffCmd(uint8_t cmd[64], const Link &link) {
 }
 
 // PHYPLLx_PIXCLK_RESYNC_CNTL (DMU base index 1) of PHY A to E, and the value Linux writes after setting the pixel clock.
+//
+// Navi 33 note: these register offsets are Navi 32-specific. Verify against Navi 33 GC 11.0.2 DMU register map.
 constexpr uint16_t kPllResyncRegs[5] = {0x40, 0x41, 0x42, 0x43, 0x4c};
 constexpr uint32_t kPllResync = 0x123;
 
 // DMUB_CMD__VBIOS / DIGX_ENCODER_CONTROL, stream setup (dig_encoder_stream_setup_parameters_v1_5): HDMI, bits per colour
 // left 0 as in the Linux trace of this card.
+//
+// Navi 33 note: same provenance caveat as setPixelClockCmd.
 inline void encoderSetupCmd(uint8_t cmd[64], const Link &link, uint32_t pclkKhz) {
     memset(cmd, 0, 64);
     cmd[0] = 128;                       // sub type 0: DIGX_ENCODER_CONTROL
@@ -195,6 +229,8 @@ inline void encoderSetupCmd(uint8_t cmd[64], const Link &link, uint32_t pclkKhz)
 
 // DMUB_CMD__VBIOS / DIG1_TRANSMITTER_CONTROL (dmub_dig_transmitter_control_data_v1_7). Disable names the connector and
 // carries no lanes or clock; enable carries four lanes and the symbol clock and leaves the connector zero.
+//
+// Navi 33 note: same provenance caveat as setPixelClockCmd.
 inline void transmitterCmd(uint8_t cmd[64], const Link &link, bool enable, uint32_t pclkKhz) {
     memset(cmd, 0, 64);
     cmd[0] = 128;
