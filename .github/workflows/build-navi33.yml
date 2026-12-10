@@ -46,6 +46,8 @@ on:
       - "tests/**"
       - "tools/**"
       - "scripts/**"
+      - "mesa-bridge/patches/**"
+      - "mesa-bridge/src/**"
       - "mesa-bridge/test/**"
       - "Makefile"
       - ".github/workflows/build-navi33.yml"
@@ -158,4 +160,74 @@ jobs:
             echo '```'
             echo "tar xzf RedNavi33-${CONFIG}.tar.gz"
             echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  radv-mesa:
+    name: RADV Mesa build (macOS x86_64)
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: rednavi33
+
+      - name: Checkout Mesa at bd830ce
+        uses: actions/checkout@v7
+        with:
+          repository: mesa/mesa
+          ref: bd830ce
+          path: mesa
+
+      - name: Install dependencies
+        run: |
+          brew install meson ninja glslang
+          pip3 install mako
+
+      - name: Apply RedNavi patch
+        run: |
+          cd mesa
+          cp ../rednavi33/mesa-bridge/patches/0001-radv-darwin-iokit.patch .
+          git apply 0001-radv-darwin-iokit.patch
+
+      - name: Build Mesa RADV
+        run: |
+          cd mesa
+          meson setup build \
+            -Dvulkan-drivers=amd \
+            -Dgallium-drivers= \
+            -Dllvm=disabled \
+            -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+            -Dplatforms= \
+            -Dvulkan-layers= \
+            -Dbuild-tests=false \
+            -Dbuildtype=release \
+            -Dgles1=disabled -Dgles2=disabled -Dopengl=false -Dvideo-codecs=
+          ninja -C build
+
+      - name: Upload RADV driver
+        uses: actions/upload-artifact@v7
+        with:
+          name: libvulkan-radeon
+          path: mesa/build/src/amd/vulkan/libvulkan_radeon.dylib
+          retention-days: 30
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### RADV Mesa build"
+            echo ""
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- Runner: $(uname -m), macOS $(sw_vers -productVersion)"
+            echo "- Mesa commit: bd830ce"
+            echo "- Artifact: \`libvulkan-radeon\`"
+            echo ""
+            echo "Download the artifact on your Mac, then run:"
+            echo '```'
+            echo "export DYLD_LIBRARY_PATH=\$PWD/build/src/amd/vulkan"
+            echo "export VK_ICD_FILENAMES=rn_icd.json"
+            echo "vulkaninfo --summary"
+            echo '```'
+            echo ""
+            echo "Cannot be tested on GitHub runners: requires the RedNavi kext loaded on a Mac with an RX 7600 XT."
           } >> "$GITHUB_STEP_SUMMARY"
