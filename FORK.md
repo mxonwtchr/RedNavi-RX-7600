@@ -15,7 +15,7 @@ has not run on the hardware.
 
 | Change | File |
 | --- | --- |
-| RX 7600 XT board row (16384 MB, `write_ok` 0, no replay, TMR offset unknown) | `RedNavi/asic_navi33.cpp` |
+| RX 7600 XT board row (16384 MB, `write_ok` 0, no replay, TMR offset 16320 MB) | `RedNavi/asic_navi33.cpp` |
 | Host test for the shared device ID and the two VRAM sizes | `tests/host/asic_test.cpp` |
 | Firmware fetch and header generation (linux-firmware, git-ignored) | `scripts/fetch_navi33_firmware.py` |
 | One-command Navi 33 build for macOS | `scripts/build_navi33.sh` |
@@ -93,7 +93,7 @@ guide is `docs/NAVI33_RX7600XT.md`.
 "Verified" means recorded on the tester's hardware in `docs/NAVI33_LADDER.md` or the linked
 logs. The display stayed on the integrated GPU in every one of those runs; the card has never
 driven a monitor on macOS. The XT has not run RedNavi at all: its row is inferred from the RX
-7600, and its PSP TMR offset is not captured. The Metal 3/4 and macOS 26 work merged from
+7600, and its PSP TMR offset is captured at 16320 MB. The Metal 3/4 and macOS 26 work merged from
 `feat/metal3-metal4` was recorded on the RX 7800 XT, not on a Navi 33 board; the RX 7600 Metal
 result above is the earlier 14-test suite.
 

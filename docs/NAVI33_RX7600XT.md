@@ -24,7 +24,7 @@ size the card reports in `RCC_CONFIG_MEMSIZE`:
 | Row | `vram_mb` (nominal) | Reported size the lookup expects | `psp_tmr_mb` | `write_ok` |
 | --- | --- | --- | --- | --- |
 | RX 7600 | 8192 | 8176 (16 MB under nominal) | 8128 | 0 |
-| RX 7600 XT | 16384 | 16368 (expected by the same rule, **unverified**) | 0 (not captured) | 0 |
+| RX 7600 XT | 16384 | 16368 (expected by the same rule, **unverified**) | 16320 (captured from Linux dmesg) | 0 |
 
 `rn_asic_lookup` accepts a report within 64 MB of the row's nominal size, so 16368 selects the
 XT row and 8176 selects the 7600 row. `tests/host/asic_test.cpp` checks both rows against the
@@ -95,11 +95,11 @@ sudo dmesg | grep -iE 'amdgpu.*(VRAM|TMR)|reserve .* for PSP TMR'
 
 The RX 7600 log has `reserve 0x1300000 from 0x81fc000000 for PSP TMR`. The VRAM MC base is
 `0x8000000000`, so the offset in MB is `(0x81fc000000 - 0x8000000000) >> 20 = 8128`. Do the same
-subtraction for the XT and pass the result as `rednavi_psp_tmr_off_mb=<MB>`. The 16 GB analogue
-would be 16320 MB (nominal minus 64 MB), but that is a guess: use the card's own log.
+subtraction for the XT and pass the result as `rednavi_psp_tmr_off_mb=<MB>`. The XT's own Linux
+log confirms `reserve 0x1300000 from 0x83fc000000 for PSP TMR`, so `(0x83fc000000 - 0x8000000000) >> 20 = 16320`.
 
-Once the value is confirmed, put it in the XT row's `psp_tmr_mb` so the boot-arg is no longer
-needed. Do not put the guess in the row before it is confirmed.
+The value `16320` is now in the XT row's `psp_tmr_mb`, so the boot-arg is no longer needed for
+rung 1. `rednavi_psp_tmr_off_mb` only overrides the row value; leave it unset to use the row.
 
 ## Install
 

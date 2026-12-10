@@ -138,7 +138,7 @@ static void testRealNavi33() {
     const rn_asic_board *xt = nullptr;
     const rn_asic *axt = rn_asic_lookup(t.data(), len, 0x7480, &xt, 16368);
     CHECK(axt == a && xt && !strcmp(xt->model, "AMD Radeon RX 7600 XT") && xt->vram_mb == 16384 && xt->write_ok == 0 && !xt->replay);
-    CHECK(xt && xt->psp_tmr_mb == 0);                                     // not captured yet: rednavi_psp_tmr_off_mb
+    CHECK(xt && xt->psp_tmr_mb == 16320);                                 // captured: reserve 0x1300000 from 0x83fc000000
     CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr, 12272));        // 12 GB is no Navi 33 board
     CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr, 4080));
 }
