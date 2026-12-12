@@ -72,6 +72,11 @@ Merged from upstream's `fix/boot-hang-hardening` (2026-12-12, open upstream PR #
   with timeout counting, retried EDID reads and a second mode set on replug. It is boot-safety
   work for the display path and has not run on hardware in this form.
 
+Merged from upstream's `feat/multimonitor` (2026-12-12):
+
+- The hot-plug trace tooling (`tools/linux_hotplug_trace.sh`) that records what Linux writes
+  and sends while a cable moves. Tooling only; it does not change the driver.
+
 ## Tracking upstream
 
 Upstream's plan for this area is issue #7: a per-ASIC table keyed by the IP discovery versions,
@@ -132,7 +137,9 @@ alone runs on any OS: `python3 scripts/fetch_navi33_firmware.py`.
 
 The same build runs on GitHub Actions: `.github/workflows/build-navi33.yml` (Actions >
 build-navi33 > Run workflow) fetches the firmware, runs the host tests, builds the Metal plug-in
-and uploads `RedNavi33-Release.tar.gz`. Set the `vbios_size` input to add `dmub_fw.h`; the
+and uploads `RedNavi33-Release.tar.gz`. Both workflows use the macOS 15 Intel image: the kexts
+are x86_64, and the arm64 macOS pool can leave jobs queued past GitHub's runner-acquisition
+limit. Set the `vbios_size` input to add `dmub_fw.h`; the
 artifact is tarred so the executable bit survives the download. `make mtl` compiles the video
 bridge into the Metal plug-in; without FFmpeg headers the plug-in still runs and video decode
 stays off. `scripts/build_video_ffmpeg.sh` prepares the headers and dylibs under

@@ -63,7 +63,9 @@ The script:
 uses headers already in `DIR`.
 
 **Remote build.** `.github/workflows/build-navi33.yml` does the same on a GitHub macOS runner:
-Actions > build-navi33 > Run workflow. Set `vbios_size` to generate `dmub_fw.h`, or leave it
+Actions > build-navi33 > Run workflow. It uses the macOS 15 Intel image (the kexts are x86_64;
+the arm64 pool can leave jobs queued past GitHub's runner-acquisition limit). Set `vbios_size` to
+generate `dmub_fw.h`, or leave it
 empty for a build without the display stages. The workflow runs the host tests, builds the Metal
 plug-in unless `skip_metal` is set, and uploads `RedNavi33-Release.tar.gz` (or `-Debug`). The
 artifact is a tar because GitHub does not keep the executable bit on uploaded files: extract it

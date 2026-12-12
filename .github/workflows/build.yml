@@ -3,7 +3,9 @@ on: [push, pull_request]
 
 jobs:
   kext:
-    runs-on: macos-15
+    # The kexts are x86_64; build them on the Intel image, whose pool is separate from the
+    # arm64 macOS pool where jobs were waiting past GitHub's 15-minute acquisition limit.
+    runs-on: macos-15-intel
     strategy:
       matrix:
         config: [Debug, Release]
