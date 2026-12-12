@@ -6,9 +6,10 @@ as the target OS. The tree starts from the `RedNavi-dev` line of 2026-11-28, whi
 `RedNavi-main` on the M6 WindowServer/Metal work, ports the newer Navi 33 evidence from `main`,
 and merges upstream's `feat/metal3-metal4` branch (2026-12-06), which adds Metal 3/4 and the
 macOS 26 fixes on top of that base. It also merges upstream's `feat/navi33-generalize` branch
-(2026-12-12), the line where upstream is now generalizing Navi 33 support; that merge brings the
-two-personality probe that keeps the firmware's framebuffer on boards whose display the kext does
-not drive. Upstream is kept as the `upstream` remote.
+(2026-12-12), the line where upstream is now generalizing Navi 33 support, and follows upstream
+`main` through the DCN 3.2.1 live-pipe snapshot and the framebuffer-publication rules. That work
+brings the two-personality probe that keeps the firmware's framebuffer on boards whose display
+the kext does not drive. Upstream is kept as the `upstream` remote.
 
 The fork does not claim a new level of support. It makes the Navi 33 profile carry the 16 GB
 board, makes the card's firmware and a Navi 33 build reproducible, and writes down what has and
@@ -52,10 +53,18 @@ because they have been verified on an RX 7600 or RX 7600 XT.
 Upstream's plan for this area is issue #7: a per-ASIC table keyed by the IP discovery versions,
 with firmware manifests, register headers, `DEV_INFO` data and display profiles behind each row.
 Helemen7 has said Navi 33 (RX 7600) is the first ASIC to move onto it. `feat/navi33-generalize`
-is the branch for that work; this fork merges it and keeps the RX 7600 XT row in
-`RedNavi/asic_navi33.cpp` until upstream's own 16 GB row lands. Before starting a Navi 33 change,
-fetch and merge `upstream/feat/navi33-generalize` first, so the work sits on the current probe and
-table shape.
+was merged into upstream `main` on 2026-12-12 and this fork now follows `main`; the RX 7600 XT row
+stays in `RedNavi/asic_navi33.cpp` until upstream's own 16 GB row lands. Before starting a Navi 33
+change, fetch and merge `upstream/main` first, so the work sits on the current probe and table
+shape.
+
+Upstream `main` also carries the DCN 3.2.1 live-pipe snapshot (`RedNavi/navi33_dcn321.h`) and the
+framebuffer-publication rules (`RedNavi/navi33_fb.h`) as header-only code with host tests; no kext
+includes them yet. The open PR #34 (`feat/gop-inherit`, 2026-12-12) is the change that uses them:
+on a board whose ASIC row says `inherit_gop`, the probe keeps the display pipe the GOP lit at boot
+and publishes the surface it scans out without writing to the display engine. The RX 7600 row is
+the one it enables. It is not merged upstream and its description says it has not run on hardware
+in that form, so this fork does not carry it yet.
 
 ## What it does not change
 
