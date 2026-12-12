@@ -9,13 +9,14 @@
 
 static const struct rn_asic_board kNavi33Boards[] = {
     // Gigabyte RX 7600: the Linux log says 8176M of VRAM and "reserve 0x1300000 from 0x81fc000000 for PSP TMR", so the TMR is at 0x1fc000000 = 8128 MB.
-    // No display replay yet: the capture lights DIG front end 0 (SYMCLKA), the Navi 32 table drives DIG4, and the DCN version is 3.2.1, not the 3.2.0 of that table.
-    {0x7480, "AMD Radeon RX 7600", 8192, nullptr, 0, {0, 0, 0, 0, 0, 0}, 8128, 0, {0, 0, 0, 0, 0, 0}},
+    // No display replay of its own: inherit_gop 1 has the probe read the pipe the GOP lit (navi33_dcn321.h) and publish its surface as the framebuffer
+    // (RedNaviProbe::inheritGopPipe). Nothing in the display engine is programmed.
+    {0x7480, "AMD Radeon RX 7600", 8192, nullptr, 0, {0, 0, 0, 0, 0, 0}, 8128, 0, {0, 0, 0, 0, 0, 0}, 1},
     // RX 7600 XT: the same die and PCI ID (1002:7480) as the RX 7600, 16 GB instead of 8 GB, so the lookup tells them apart by RCC_CONFIG_MEMSIZE (16368 MB reported).
     // PSP TMR captured from Linux: "reserve 0x1300000 from 0x83fc000000 for PSP TMR", so the TMR is at 0x3fc000000 = 16320 MB.
-    // No display replay yet: the capture lights DIG front end 0 (SYMCLKA), the Navi 32 table drives DIG4, and the DCN version is 3.2.1, not the 3.2.0 of that table.
-    {0x7480, "AMD Radeon RX 7600 XT", 16384, nullptr, 0, {0, 0, 0, 0, 0, 0}, 16320, 0, {0, 0, 0, 0, 0, 0}},
-    {0, nullptr, 0, nullptr, 0, {0, 0, 0, 0, 0, 0}, 0, 0, {0, 0, 0, 0, 0, 0}},
+    // No display replay and no verified GOP pipe of its own yet: inherit_gop 0 keeps the probe read-only and the firmware framebuffer in place.
+    {0x7480, "AMD Radeon RX 7600 XT", 16384, nullptr, 0, {0, 0, 0, 0, 0, 0}, 16320, 0, {0, 0, 0, 0, 0, 0}, 0},
+    {0, nullptr, 0, nullptr, 0, {0, 0, 0, 0, 0, 0}, 0, 0, {0, 0, 0, 0, 0, 0}, 0},
 };
 
 extern const struct rn_asic kRNAsicNavi33 = {

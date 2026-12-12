@@ -102,20 +102,21 @@ static void testLookup() {
     CHECK(!rn_asic_lookup(t.data(), static_cast<uint32_t>(t.size()), 0x747E, nullptr));
 }
 
-// Which boards take the IOFramebuffer slot (RedNaviProbe::probe): only a board with write_ok and a replay, matched by device ID and memory size.
+// Which boards take the IOFramebuffer slot (RedNaviProbe::probe): a board the kext programs itself (write_ok and a replay),
+// or one whose GOP-lit pipe it inherits read-only (inherit_gop), matched by device ID and memory size.
 static void testDrivesDisplay() {
-    CHECK(rn_board_drives_display(0x747E, 16368));    // RX 7800 XT, RCC_CONFIG_MEMSIZE as read on the card
-    CHECK(rn_board_drives_display(0x747E, 16320));    // lower edge of the 64 MB window
-    CHECK(!rn_board_drives_display(0x747E, 16319));   // just outside it: no board, so no framebuffer slot
-    CHECK(rn_board_drives_display(0x747E, 16448));    // upper edge of the 64 MB window
-    CHECK(!rn_board_drives_display(0x747E, 16449));   // just outside it
-    CHECK(!rn_board_drives_display(0x747E, 12272));   // RX 7700 XT: replay, but write_ok 0
-    CHECK(!rn_board_drives_display(0x7480, 8176));    // RX 7600: no display path
-    CHECK(!rn_board_drives_display(0x7480, 16368));   // RX 7600 XT: no display path
-    CHECK(!rn_board_drives_display(0x744C, 24560));   // Navi 31: not in the table
-    CHECK(!rn_board_drives_display(0x747E, 8176));    // a size that is no board of the ID
-    CHECK(!rn_board_drives_display(0x747E, 0));       // unread size: not a wildcard
-    CHECK(!rn_board_drives_display(0x747E, 0xFFFFFFFF));   // a dead read of the register
+    CHECK(rn_board_display(0x747E, 16368) == RN_DISPLAY_OWN);       // RX 7800 XT, RCC_CONFIG_MEMSIZE as read on the card
+    CHECK(rn_board_display(0x747E, 16320) == RN_DISPLAY_OWN);       // lower edge of the 64 MB window
+    CHECK(rn_board_display(0x747E, 16319) == RN_DISPLAY_NONE);      // just outside it: no board, so no framebuffer slot
+    CHECK(rn_board_display(0x747E, 16448) == RN_DISPLAY_OWN);       // upper edge of the 64 MB window
+    CHECK(rn_board_display(0x747E, 16449) == RN_DISPLAY_NONE);      // just outside it
+    CHECK(rn_board_display(0x747E, 12272) == RN_DISPLAY_NONE);      // RX 7700 XT: replay, but write_ok 0
+    CHECK(rn_board_display(0x7480, 8176) == RN_DISPLAY_INHERIT);    // RX 7600: no replay, inherits the pipe the GOP lit
+    CHECK(rn_board_display(0x7480, 16368) == RN_DISPLAY_NONE);      // RX 7600 XT: no replay and no verified GOP pipe of its own
+    CHECK(rn_board_display(0x744C, 24560) == RN_DISPLAY_NONE);      // Navi 31: not in the table
+    CHECK(rn_board_display(0x747E, 8176) == RN_DISPLAY_NONE);       // a size that is no board of the ID
+    CHECK(rn_board_display(0x747E, 0) == RN_DISPLAY_NONE);          // unread size: not a wildcard
+    CHECK(rn_board_display(0x747E, 0xFFFFFFFF) == RN_DISPLAY_NONE); // a dead read of the register
 }
 
 static void testBad() {
@@ -149,12 +150,14 @@ static void testRealNavi33() {
     const rn_asic *a = rn_asic_lookup(t.data(), len, 0x7480, &board, 8176);
     CHECK(a && !strcmp(a->name, "Navi 33") && board && !strcmp(board->model, "AMD Radeon RX 7600") && board->vram_mb == 8192);
     CHECK(board && board->write_ok == 0 && !board->replay && board->psp_tmr_mb == 8128 && (uint64_t)board->psp_tmr_mb < board->vram_mb);
+    CHECK(board && board->inherit_gop == 1);                              // no replay of its own: the probe inherits the GOP pipe
     CHECK(a && a->drm_info && a->drm_info->dev_info[0] == 0x80 && a->drm_info->dev_info[1] == 0x74 && a->drm_info->fw_count == 16);
     // The RX 7600 XT shares the PCI ID and has 16 GB; the memory size picks its row.
     const rn_asic_board *xt = nullptr;
     const rn_asic *axt = rn_asic_lookup(t.data(), len, 0x7480, &xt, 16368);
     CHECK(axt == a && xt && !strcmp(xt->model, "AMD Radeon RX 7600 XT") && xt->vram_mb == 16384 && xt->write_ok == 0 && !xt->replay);
     CHECK(xt && xt->psp_tmr_mb == 16320);                                 // captured: reserve 0x1300000 from 0x83fc000000
+    CHECK(xt && xt->inherit_gop == 0);                                    // no verified GOP pipe on the XT yet: keep the boot framebuffer
     CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr, 12272));        // 12 GB is no Navi 33 board
     CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr, 4080));
 }
