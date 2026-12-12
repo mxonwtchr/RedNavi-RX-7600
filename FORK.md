@@ -4,12 +4,15 @@ This repository is a fork of [Helemen7/RedNavi](https://github.com/Helemen7/RedN
 Navi 33 boards, the RX 7600 and the RX 7600 XT (both `1002:7480`), with macOS Tahoe (Darwin 25)
 as the target OS. The tree starts from the `RedNavi-dev` line of 2026-11-28, which is ahead of
 `RedNavi-main` on the M6 WindowServer/Metal work, ports the newer Navi 33 evidence from `main`,
-and merges upstream's `feat/metal3-metal4` branch (2026-12-06), which adds Metal 3/4 and the
-macOS 26 fixes on top of that base. It also merges upstream's `feat/navi33-generalize` branch
-(2026-12-12), the line where upstream is now generalizing Navi 33 support, and follows upstream
-`main` through the DCN 3.2.1 live-pipe snapshot and the framebuffer-publication rules. That work
-brings the two-personality probe that keeps the firmware's framebuffer on boards whose display
-the kext does not drive. Upstream is kept as the `upstream` remote.
+and merges upstream's `feat/metal3-metal4` branch, which adds Metal 3/4 and the macOS 26 fixes on
+top of that base. On 2026-12-12 it merged that branch's newer video and WindowServer performance
+line (through `port/video-decode`: VCN VideoToolbox decode, AV1 and VP9, batched clears and parked
+zero-copy images) and upstream's `feat/gop-inherit` display takeover, which lets the RX 7600
+publish the pipe the GOP lit without writing to it. It also merges upstream's
+`feat/navi33-generalize` branch, the line where upstream is now generalizing Navi 33 support, and
+follows upstream `main` through the DCN 3.2.1 live-pipe snapshot and the framebuffer-publication
+rules. That work brings the two-personality probe that keeps the firmware's framebuffer on boards
+whose display the kext does not drive. Upstream is kept as the `upstream` remote.
 
 The fork does not claim a new level of support. It makes the Navi 33 profile carry the 16 GB
 board, makes the card's firmware and a Navi 33 build reproducible, and writes down what has and
@@ -19,7 +22,7 @@ has not run on the hardware.
 
 | Change | File |
 | --- | --- |
-| RX 7600 XT board row (16384 MB, `write_ok` 0, no replay, TMR offset 16320 MB) | `RedNavi/asic_navi33.cpp` |
+| RX 7600 XT board row (16384 MB, `write_ok` 0, `inherit_gop` 0, no replay, TMR offset 16320 MB) | `RedNavi/asic_navi33.cpp` |
 | Host test for the shared device ID and the two VRAM sizes | `tests/host/asic_test.cpp` |
 | Firmware fetch and header generation (linux-firmware, git-ignored) | `scripts/fetch_navi33_firmware.py` |
 | One-command Navi 33 build for macOS | `scripts/build_navi33.sh` |
@@ -34,19 +37,40 @@ Ported from `RedNavi-main`, which is ahead on Navi 33 evidence:
 - `docs/NAVI33_LADDER.md`: the 2026-11-22 status header and the issue #26 display-capture plan.
 - `docs/logs/navi33/dp1-kms-live-2026-12-02.md`: the read-only DP-1 KMS capture of an RX 7600.
 
-Merged from upstream's `feat/metal3-metal4` (2026-12-06), which continues the same
-`RedNavi-dev` tree:
+Merged from upstream's `feat/metal3-metal4` line (first on 2026-12-06, updated on 2026-12-12
+through `feat/vt-av1` and `port/video-decode`), which continues the same `RedNavi-dev` tree:
 
 - Metal 3 argument buffers, residency sets, shared textures, Metal I/O, visible function tables,
   indirect command buffers, and Metal 3 reporting to System Information and `system_profiler`.
 - macOS 26 (Tahoe) Liquid Glass and Dock rendering fixes: mipmap-level rendering, the render
   area, pooled image memory, the bounded async flush and the SSE2 surface-row sync.
+- WindowServer performance work: clear-only passes recorded in the open batch, zero-copy
+  IOSurface images parked for the next texture, asynchronous flush, card-side copies of planar
+  surfaces, and per-pass GPU profiling.
+- Video decode: VCN submission for VideoToolbox clients, the VideoToolbox bridge and the FFmpeg
+  Vulkan decoder (`RedNaviVideo/`), the AV1 decoder (`feat/vt-av1`) and VP9 registration
+  (`port/video-decode`).
 - The branch's Navi 32 display/HDMI/power work and its accelerator bring-up changes. These are
-  part of the merged tree but do not add Navi 33 display support.
+  part of the merged tree but do not add a native Navi 33 display path.
 
-The Metal 3/4 and macOS 26 results were recorded on the RX 7800 XT (Navi 32), not on a Navi 33
-board. They are in this fork because they are the current upstream Metal path for Tahoe, not
-because they have been verified on an RX 7600 or RX 7600 XT.
+The Metal 3/4, macOS 26, video and performance results were recorded on the RX 7800 XT (Navi 32),
+not on a Navi 33 board. They are in this fork because they are the current upstream path for
+Tahoe, not because they have been verified on an RX 7600 or RX 7600 XT.
+
+Merged from upstream's `feat/gop-inherit` (2026-12-12, still an open upstream PR):
+
+- `rn_board_display()` and the `inherit_gop` row capability. On an inherit board the probe takes
+  the `IOFramebuffer` slot only when the boot console lies inside the card's BAR0, then keeps the
+  pipe the GOP lit and publishes the surface it scans out (`RedNavi/navi33_dcn321.h`,
+  `RedNavi/navi33_fb.h`). Nothing in the display engine is written.
+- The RX 7600 row enables it. The fork's RX 7600 XT row keeps `inherit_gop` 0, so the XT stays on
+  the read-only probe personality and the firmware framebuffer until its own pipe is verified.
+
+Merged from upstream's `fix/boot-hang-hardening` (2026-12-12, open upstream PR #29):
+
+- Breadcrumbs for the DMCUB load and the last mode set, a second DMCUB load, longer inbox waits
+  with timeout counting, retried EDID reads and a second mode set on replug. It is boot-safety
+  work for the display path and has not run on hardware in this form.
 
 ## Tracking upstream
 
@@ -55,32 +79,37 @@ with firmware manifests, register headers, `DEV_INFO` data and display profiles 
 Helemen7 has said Navi 33 (RX 7600) is the first ASIC to move onto it. `feat/navi33-generalize`
 was merged into upstream `main` on 2026-12-12 and this fork now follows `main`; the RX 7600 XT row
 stays in `RedNavi/asic_navi33.cpp` until upstream's own 16 GB row lands. Before starting a Navi 33
-change, fetch and merge `upstream/main` first, so the work sits on the current probe and table
-shape.
+change, fetch and merge `upstream/main`, `upstream/feat/gop-inherit`,
+`upstream/port/video-decode` and `upstream/fix/boot-hang-hardening` first, so the work sits on the
+current probe, table, video and boot-safety lines. `feat/metal3-metal4` and `feat/vt-av1` are
+ancestors of `port/video-decode`; merging the tip brings all three.
 
-Upstream `main` also carries the DCN 3.2.1 live-pipe snapshot (`RedNavi/navi33_dcn321.h`) and the
-framebuffer-publication rules (`RedNavi/navi33_fb.h`) as header-only code with host tests; no kext
-includes them yet. The open PR #34 (`feat/gop-inherit`, 2026-12-12) is the change that uses them:
-on a board whose ASIC row says `inherit_gop`, the probe keeps the display pipe the GOP lit at boot
-and publishes the surface it scans out without writing to the display engine. The RX 7600 row is
-the one it enables. It is not merged upstream and its description says it has not run on hardware
-in that form, so this fork does not carry it yet.
+Upstream `main` carries the DCN 3.2.1 live-pipe snapshot (`RedNavi/navi33_dcn321.h`) and the
+framebuffer-publication rules (`RedNavi/navi33_fb.h`). This fork also carries PR #34
+(`feat/gop-inherit`): on a board whose ASIC row says `inherit_gop`, the probe keeps the display
+pipe the GOP lit at boot and publishes the surface it scans out without writing to the display
+engine. The RX 7600 row enables it; the XT row does not. The upstream PR is still open and its
+description says it has not run on hardware in that form; the design comes from darrenintr's fork,
+where it drives a GPU-composed desktop on an RX 7600.
 
 ## What it does not change
 
 - **`write_ok` stays 0 on both Navi 33 boards.** Flipping it would run the whole Navi 32 start
   sequence, including the display stages, on a die whose display path has no replay table. The
-  only write path is the opt-in ladder (`rednavi_ladder33`), one rung per boot. Because both rows
-  stay fail-closed, `rn_board_drives_display` returns false and the probe registers its read-only
-  personality instead of the `IOFramebuffer` one: the firmware's boot framebuffer stays, and a
-  machine with no iGPU still reaches the desktop.
-- **No display replay for Navi 33.** The RX 7600 capture lights DIG front end 0 and the DCN is
-  3.2.1; the Navi 32 replay table drives DIG4 and is not a substitute. Issue #26 tracks the
-  capture a table would be made from.
-- **No Navi 33 Tahoe validation.** The merged `feat/metal3-metal4` branch has run on macOS 26.7.3
-  (Tahoe, 25G342) with an RX 7800 XT (Navi 32), including the Dock and Liquid Glass fixes. No
-  Navi 33 board has run on Darwin 25. The accelerator ABI in `docs/M6_ACCEL_ABI.md` was generated
-  on macOS 15.7.3 (kernel 24.6.0) and its object sizes probed on 15.8.2;
+  only write path is the opt-in ladder (`rednavi_ladder33`), one rung per boot. `rn_board_display`
+  keeps the display decision separate: the RX 7600 row is `RN_DISPLAY_INHERIT` (read-only GOP
+  pipe), the XT row is `RN_DISPLAY_NONE`, so the XT registers the read-only personality and keeps
+  the firmware's boot framebuffer. A machine with no iGPU still reaches the desktop.
+- **No native display replay for Navi 33.** The RX 7600 capture lights DIG front end 0 and the
+  DCN is 3.2.1; the Navi 32 replay table drives DIG4 and is not a substitute. The RX 7600's
+  `inherit_gop` path publishes the firmware-lit pipe without programming it; that is not a replay
+  table and does not enable mode changes, flips or the XT. Issue #26 tracks the capture a table
+  would be made from.
+- **No Navi 33 Tahoe validation.** The merged `feat/metal3-metal4` line has run on macOS 26.7.3
+  (Tahoe, 25G342) with an RX 7800 XT (Navi 32), including the Dock, Liquid Glass, video and
+  WindowServer performance fixes. No Navi 33 board has run on Darwin 25. The accelerator ABI in
+  `docs/M6_ACCEL_ABI.md` was generated on macOS 15.7.3 (kernel 24.6.0) and its object sizes probed
+  on 15.8.2;
   `docs/NAVI33_RX7600XT.md` lists what has to be re-measured before any Navi 33 Tahoe claim.
 - **No firmware or generated headers in git.** `LICENSE.amdgpu` allows binary redistribution
   only and forbids reverse engineering; the repository redistributes neither the blobs nor the
@@ -104,7 +133,10 @@ alone runs on any OS: `python3 scripts/fetch_navi33_firmware.py`.
 The same build runs on GitHub Actions: `.github/workflows/build-navi33.yml` (Actions >
 build-navi33 > Run workflow) fetches the firmware, runs the host tests, builds the Metal plug-in
 and uploads `RedNavi33-Release.tar.gz`. Set the `vbios_size` input to add `dmub_fw.h`; the
-artifact is tarred so the executable bit survives the download.
+artifact is tarred so the executable bit survives the download. `make mtl` compiles the video
+bridge into the Metal plug-in; without FFmpeg headers the plug-in still runs and video decode
+stays off. `scripts/build_video_ffmpeg.sh` prepares the headers and dylibs under
+`build/ffmpeg-video/`. None of that video path has run on Navi 33.
 
 The manual equivalent and the boot-args are in `docs/NAVI33_LADDER.md`; the board-specific
 guide is `docs/NAVI33_RX7600XT.md`.
@@ -113,13 +145,14 @@ guide is `docs/NAVI33_RX7600XT.md`.
 
 | Board | Probe / IP discovery | Ladder rungs 1-4c | RADV Vulkan | Metal suite | Native display |
 | --- | --- | --- | --- | --- | --- |
-| RX 7600 (8 GB) | verified on macOS 15 | verified 2026-11-17/19 | verified 2026-11-20 | 14/14, 2026-11-22 | not working |
-| RX 7600 XT (16 GB) | row added, not run | not run | not run | not run | not working |
+| RX 7600 (8 GB) | verified on macOS 15 | verified 2026-11-17/19 | verified 2026-11-20 | 14/14, 2026-11-22 | GOP pipe, read-only (not yet run in this form) |
+| RX 7600 XT (16 GB) | row added, not run | not run | not run | not run | read-only probe; boot framebuffer stays |
 
 "Verified" means recorded on the tester's hardware in `docs/NAVI33_LADDER.md` or the linked
-logs. The display stayed on the integrated GPU in every one of those runs; the card has never
-driven a monitor on macOS. The XT has not run RedNavi at all: its row is inferred from the RX
-7600, and its PSP TMR offset is captured at 16320 MB. The Metal 3/4 feature work merged from
+logs. The display stayed on the integrated GPU in every recorded run; the RX 7600's inherited GOP
+path was merged on 2026-12-12 but has not run on hardware in this fork. The XT has not run RedNavi
+at all: its row is inferred from the RX 7600, its PSP TMR offset is captured at 16320 MB, and its
+row keeps `inherit_gop` 0. The Metal 3/4, video and WindowServer performance work merged from
 `feat/metal3-metal4` was developed on the RX 7800 XT; the RX 7600 Metal result above is the Navi
 33 14-test suite, four consecutive boots with the late-attach accelerator.
 

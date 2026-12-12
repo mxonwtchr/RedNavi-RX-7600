@@ -8,12 +8,14 @@ done before any macOS Tahoe (Darwin 25) claim.
 RX 7600, which has run the ladder, RADV and the Metal suite on macOS 15 with its display on the
 integrated GPU. Treat every XT result as new evidence, not as a port of the 7600 result.
 
-**Metal 3/4 from upstream.** The fork now merges upstream's `feat/metal3-metal4` (2026-12-06):
-Metal 3 argument buffers, residency sets, shared textures, Metal I/O, visible function tables,
-indirect command buffers, Metal 3 reporting, and the macOS 26 (Tahoe) Dock and Liquid Glass
-fixes. Those were developed and tested on the RX 7800 XT (Navi 32) on macOS 26.7.3, not on a
-Navi 33 board. They do not add a Navi 33 display replay and do not change either row's
-`write_ok`.
+**Upstream Metal, video and display work.** The fork merges upstream's `feat/metal3-metal4` line
+through `port/video-decode` (2026-12-12): Metal 3 argument buffers, residency sets, shared
+textures, Metal I/O, visible function tables, indirect command buffers, Metal 3 reporting, the
+macOS 26 (Tahoe) Dock and Liquid Glass fixes, WindowServer performance work, and VCN video decode
+with AV1 and VP9. All of that was developed and tested on the RX 7800 XT (Navi 32) on macOS
+26.7.3, not on a Navi 33 board. The fork also merges `feat/gop-inherit`: the RX 7600 row can
+publish the pipe the GOP lit, read-only. The XT row keeps `inherit_gop` 0, so none of these
+merges changes the XT's read-only probe or its `write_ok` 0.
 
 ## The board and how it is matched
 
@@ -21,10 +23,10 @@ The RX 7600 and RX 7600 XT are the same die (Navi 33, GC 11.0.2, DCN 3.2.1, MP0/
 SDMA 6.0.2) and share the PCI device ID `1002:7480`. The lookup tells them apart by the memory
 size the card reports in `RCC_CONFIG_MEMSIZE`:
 
-| Row | `vram_mb` (nominal) | Reported size the lookup expects | `psp_tmr_mb` | `write_ok` |
-| --- | --- | --- | --- | --- |
-| RX 7600 | 8192 | 8176 (16 MB under nominal) | 8128 | 0 |
-| RX 7600 XT | 16384 | 16368 (expected by the same rule, **unverified**) | 16320 (captured from Linux dmesg) | 0 |
+| Row | `vram_mb` (nominal) | Reported size the lookup expects | `psp_tmr_mb` | `write_ok` | `inherit_gop` |
+| --- | --- | --- | --- | --- | --- |
+| RX 7600 | 8192 | 8176 (16 MB under nominal) | 8128 | 0 | 1 |
+| RX 7600 XT | 16384 | 16368 (expected by the same rule, **unverified**) | 16320 (captured from Linux dmesg) | 0 | 0 |
 
 `rn_asic_lookup` accepts a report within 64 MB of the row's nominal size, so 16368 selects the
 XT row and 8176 selects the 7600 row. `tests/host/asic_test.cpp` checks both rows against the
@@ -114,11 +116,14 @@ the boot kernel collection.
    kext.
    The kext has two personalities for the same IDs: `RedNaviProbe` in the `IOFramebuffer`
    category (score 30000) and `RedNaviProbeReadOnly` in a category of its own (score 0).
-   `RedNaviProbe::probe` reads `RCC_CONFIG_MEMSIZE`, looks the board up, and lets only the
-   `IOFramebuffer` personality take a board whose row has `write_ok` and a display replay. Both
-   Navi 33 rows are fail-closed, so the XT registers as the read-only service and the firmware's
-   boot framebuffer stays; this is what lets a machine without an iGPU reach the desktop. The
-   7800 XT still takes the framebuffer slot.
+   `RedNaviProbe::probe` reads `RCC_CONFIG_MEMSIZE`, looks the board up, and decides the display
+   path. The `IOFramebuffer` personality takes a board the kext programs itself (`write_ok` and a
+   replay), or one whose GOP-lit pipe it can inherit read-only (`inherit_gop`; the RX 7600 row has
+   it). Both Navi 33 rows keep `write_ok` 0, and the XT row also keeps `inherit_gop` 0, so the XT
+   registers as the read-only service and the firmware's boot framebuffer stays; this is what lets
+   a machine without an iGPU reach the desktop. The 7800 XT still takes the framebuffer slot the
+   normal way, and an RX 7600 on the same build can take it read-only when its boot console lies
+   inside its BAR0.
 2. **Framebuffer and accelerator (`RedNaviFB.kext`, `RedNaviAccel2.kext`).** SIP off
    (`csr-active-config` `FF0F0000`, not in `NVRAM > Delete`), then either
    `sudo scripts/install_fb_kext.sh build/Release-navi33/RedNaviFB.kext` and
@@ -161,7 +166,10 @@ until the ladder section: the probe runs with no `rednavi_*` write arguments.
    later build with `dmub_fw.h`. If the reported VRAM is not 16368, stop: the XT row's lookup
    value needs the card's real number first. The service that registers is
    `RedNaviProbeReadOnly` (match category `RedNaviProbe`): `ioreg -rc IOFramebuffer` should not
-   list RedNavi on this board, and the boot framebuffer stays. That is expected.
+   list RedNavi on this board, and the boot framebuffer stays. That is expected. An RX 7600 on
+   the same build is different: its row has `inherit_gop` 1, so when the boot console is inside
+   its BAR0 the probe registers `RedNaviProbe` and publishes the GOP surface. Do not read that
+   path as an XT result.
 3. **Re-verify the PSP TMR offset (only for a new board row).** The XT's 16320 MB is already in
    the row. On another board, capture it from the board's own Linux log first:
    ```

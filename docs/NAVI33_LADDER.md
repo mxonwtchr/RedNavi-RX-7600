@@ -4,7 +4,8 @@ State (2026-11-22): the staged RX 7600 runs recorded below have progressed throu
 
 The 16 GB RX 7600 XT has the same device ID (`1002:7480`) and its own row, with its captured
 `psp_tmr_mb` of 16320 MB; `docs/NAVI33_RX7600XT.md` is its board guide. Nothing below has run on
-an XT.
+an XT, and the XT row keeps `inherit_gop` 0, so the display section below describes the RX 7600
+only.
 
 ## Why a ladder
 

@@ -42,11 +42,13 @@ on:
       - "RedNaviAccel/**"
       - "RedNaviAccel2/**"
       - "RedNaviMTL/**"
+      - "RedNaviVideo/**"
       - "compat/**"
       - "tests/**"
       - "tools/**"
       - "scripts/**"
       - "mesa-bridge/test/**"
+      - "mesa-bridge/patches/**"
       - "Makefile"
       - ".github/workflows/build-navi33.yml"
 
