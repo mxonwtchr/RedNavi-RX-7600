@@ -47,6 +47,16 @@ The Metal 3/4 and macOS 26 results were recorded on the RX 7800 XT (Navi 32), no
 board. They are in this fork because they are the current upstream Metal path for Tahoe, not
 because they have been verified on an RX 7600 or RX 7600 XT.
 
+## Tracking upstream
+
+Upstream's plan for this area is issue #7: a per-ASIC table keyed by the IP discovery versions,
+with firmware manifests, register headers, `DEV_INFO` data and display profiles behind each row.
+Helemen7 has said Navi 33 (RX 7600) is the first ASIC to move onto it. `feat/navi33-generalize`
+is the branch for that work; this fork merges it and keeps the RX 7600 XT row in
+`RedNavi/asic_navi33.cpp` until upstream's own 16 GB row lands. Before starting a Navi 33 change,
+fetch and merge `upstream/feat/navi33-generalize` first, so the work sits on the current probe and
+table shape.
+
 ## What it does not change
 
 - **`write_ok` stays 0 on both Navi 33 boards.** Flipping it would run the whole Navi 32 start
