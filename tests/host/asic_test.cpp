@@ -147,6 +147,10 @@ static void testRealNavi33() {
 // keeps the boot framebuffer, because without an iGPU WindowServer would otherwise have no framebuffer at all.
 static void testProbePersonality() {
     CHECK(rn_board_drives_display(0x747E, 16368));      // RX 7800 XT: the board the kext writes to and drives
+    CHECK(rn_board_drives_display(0x747E, 16320));      // lower edge of the 64 MB window
+    CHECK(!rn_board_drives_display(0x747E, 16319));     // just outside it: no row, so no framebuffer slot
+    CHECK(rn_board_drives_display(0x747E, 16448));      // upper edge of the 64 MB window
+    CHECK(!rn_board_drives_display(0x747E, 16449));     // just outside it
     CHECK(!rn_board_drives_display(0x747E, 12272));     // RX 7700 XT: a display table but no write path
     CHECK(rn_board_drives_display(0x747E, 0));          // size not read: the first row of the ID decides
     CHECK(!rn_board_drives_display(0x7480, 8176));      // RX 7600: fail-closed row, no replay
