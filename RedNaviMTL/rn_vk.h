@@ -27,6 +27,7 @@ const char *rn_vk_device_name(const rn_vk *vk);
 // Host-visible, host-coherent storage buffer, mapped for good.
 rn_vk_buffer *rn_vk_buffer_create(rn_vk *vk, size_t bytes);
 int rn_vk_buffer_is_vram(const rn_vk_buffer *b);   // made by rn_vk_buffer_create_vram (a heap's range: its parent's placement is not known here)
+rn_vk_buffer *rn_vk_buffer_from_host(rn_vk *vk, void *ptr, size_t bytes);   // card-side view of page-aligned host memory (an IOSurface's), for rn_vk_batch_image_buffer; no CPU mapping; NULL: not possible
 rn_vk_buffer *rn_vk_buffer_create_vram(rn_vk *vk, size_t bytes);   // CPU-visible VRAM within a small per-process budget; NULL when it does not fit (take rn_vk_buffer_create)
 rn_vk_buffer *rn_vk_buffer_create_in(rn_vk *vk, rn_vk_buffer *parent, size_t offset, size_t bytes);   // bytes of parent's memory (a heap's buffer); NULL if offset is misaligned
 void *rn_vk_buffer_contents(rn_vk_buffer *b);
@@ -95,7 +96,9 @@ void rn_vk_sampler_destroy(rn_vk *vk, rn_vk_sampler *s);
 // translator's threads-dynamic kernels, which also take 48 bytes of push constants (push_bytes) per dispatch region and are run with rn_vk_dispatch_threads.
 #define RN_VK_MAX_BINDINGS 64
 enum { RN_VK_BUFFER = 0, RN_VK_SAMPLED_IMAGE = 1, RN_VK_STORAGE_IMAGE = 2, RN_VK_SAMPLER = 3, RN_VK_STATIC_SAMPLER = 4, RN_VK_INPUT_ATTACHMENT = 6 };    // the numbers of rn_air.h
-typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; } rn_vk_binding;   // sampler: for RN_VK_STATIC_SAMPLER
+// sampler: for RN_VK_STATIC_SAMPLER. element, count: one descriptor of an array binding (array<texture2d<float>, count> of the shader), element in 0 ... count - 1; the entries of
+// one array share `binding`, and the layout gets the binding once with count descriptors. count 0 or 1: a plain binding.
+typedef struct { uint32_t binding; uint32_t writable; uint32_t kind; const rn_vk_sampler_desc *sampler; uint32_t element, count; } rn_vk_binding;
 // The global set 2 of sampled images and samplers that argument buffers index (a handle is a slot; 0 is the null handle). The slot of an image or a sampler is made the first time it is asked for
 // and lives as long as the object; 0 means the device cannot do it. rn_vk_bindless_use_image names an image the next dispatch of this thread reaches through an argument buffer, so that it is current
 // on the card.
@@ -195,6 +198,7 @@ int rn_vk_image_skip_upload(rn_vk *vk, rn_vk_image *img, rn_vk_buffer *buf, uint
 extern __thread const char *rn_vk_prof_name;       // the kernel of the next dispatch (profile)
 void rn_vk_prof_dump(void (*line)(const char *));
 int rn_vk_batch_image_buffer(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h, int to_image);
+int rn_vk_batch_host_copy(rn_vk *vk, rn_vk_image *im, rn_vk_buffer *buf, uint64_t off, size_t bpr, uint32_t x, uint32_t y, uint32_t w, uint32_t h, int to_image);   // as rn_vk_batch_image_buffer, also without dispatch batching
 int rn_vk_batch_buffer_copy(rn_vk *vk, rn_vk_buffer *src, uint64_t soff, rn_vk_buffer *dst, uint64_t doff, uint64_t size);
 int rn_vk_batch_buffer_fill(rn_vk *vk, rn_vk_buffer *dst, uint64_t off, uint64_t size, uint32_t value);
 int rn_vk_batch_image_region(rn_vk *vk, rn_vk_image *src, rn_vk_image *dst, uint32_t sx, uint32_t sy, uint32_t dx, uint32_t dy, uint32_t w, uint32_t h);
@@ -206,6 +210,23 @@ int rn_vk_render_pass(rn_vk *vk, const rn_vk_target *targets, unsigned ntargets,
 int rn_vk_render_pass_ds(rn_vk *vk, const rn_vk_target *targets, unsigned ntargets, const rn_vk_depth_target *depth, const rn_vk_draw *draws, unsigned ndraws);   // depth: NULL for none
 
 // The test of tools/mtl_init_harness: the compute shader of mesa-bridge/test/vk_dispatch.comp (v[i] = i * 3 + 7, 64 invocations per group). Prints to stderr, returns 0 when every value is right.
+// Video decode (RedNaviVideo, after darrenintr's port). The shared device here has no video queue, so rn_vk_get_video_device_info answers 0 and the VideoToolbox
+// bridge opens a decode device of its own on the same RADV.
+typedef struct {
+    void *instance;                 // VkInstance
+    void *physical_device;          // VkPhysicalDevice
+    void *device;                   // VkDevice
+    void *gipa;                     // PFN_vkGetInstanceProcAddr
+    int   tx_queue_family;          // compute and transfer family for the video transfers
+    int   decode_queue_family;      // VK_QUEUE_VIDEO_DECODE_BIT_KHR family (-1 if none)
+    uint32_t video_codec_ops;       // VkVideoCodecOperationFlagsKHR
+    const char *const *enabled_dev_extensions;
+    uint32_t enabled_dev_extension_count;
+    const void *device_features2;   // const VkPhysicalDeviceFeatures2 *
+} rn_vk_video_device_info;
+int rn_vk_get_video_device_info(const rn_vk *vk, rn_vk_video_device_info *out);
+int rn_vk_video_client_allowed(void);             // not WindowServer, and RN_VIDEO_DISABLE unset
+uint32_t rn_vk_video_codec_ops(const rn_vk *vk);  // the decode codec operations of the GPU's video decode queue family (0: none)
 int rn_vk_selftest(const char *dir);
 
 #ifdef __cplusplus
