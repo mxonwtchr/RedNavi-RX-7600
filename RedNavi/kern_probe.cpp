@@ -600,6 +600,7 @@ private:
     bool readEdidAux(uint32_t eng, uint8_t *out, uint32_t maxLen, uint32_t *outLen);
 
 public:
+    IOService *probe(IOService *provider, SInt32 *score) override;
     bool start(IOService *provider) override;
     void stop(IOService *provider) override;
 };
@@ -647,6 +648,25 @@ void RedNaviProbe::enableAtomicOps() {
     if (ok) { pci->configWrite16(cap + 0x28, ctl2 | (1u << 6)); ctl2 = pci->configRead16(cap + 0x28); }
     add("GPU ctl2 0x%x: %s", ctl2, ok ? ((ctl2 & (1u << 6)) ? "requester enabled" : "requester bit did not stick") : why);
     setProperty("pcie-atomics", text);
+}
+
+// Info.plist has two personalities of this class for the same device IDs: one in the IOFramebuffer category (score 30000, it replaces the boot framebuffer)
+// and one in a category of its own (the boot framebuffer stays). Only the one that fits the board accepts: a board the kext drives the display of takes the
+// framebuffer slot; any other board keeps the GOP framebuffer, because without an iGPU WindowServer would otherwise have no framebuffer at all.
+IOService *RedNaviProbe::probe(IOService *provider, SInt32 *score) {
+    IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, provider);
+    if (!dev || !IOService::probe(provider, score)) return nullptr;
+    uint32_t vramMB = 0;
+    dev->setMemoryEnable(true);
+    if (IOMemoryMap *map = dev->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0 + kRNRegBar * 4)) {
+        if (map->getLength() > kRNRccConfigMemsize)
+            vramMB = *reinterpret_cast<volatile uint32_t *>(map->getVirtualAddress() + kRNRccConfigMemsize);
+        map->release();
+    }
+    const bool display = rn_board_drives_display(dev->configRead16(kIOPCIConfigDeviceID), vramMB);
+    OSString *category = OSDynamicCast(OSString, getProperty(gIOMatchCategoryKey));
+    const bool fbSlot = category && category->isEqualTo("IOFramebuffer");
+    return display == fbSlot ? this : nullptr;
 }
 
 void RedNaviProbe::dumpPci() {

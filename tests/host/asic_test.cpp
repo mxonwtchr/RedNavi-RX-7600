@@ -143,6 +143,18 @@ static void testRealNavi33() {
     CHECK(!rn_asic_lookup(t.data(), len, 0x7480, nullptr, 4080));
 }
 
+// The probe takes the IOFramebuffer slot only on a board whose row has write_ok and a display replay; every other board
+// keeps the boot framebuffer, because without an iGPU WindowServer would otherwise have no framebuffer at all.
+static void testProbePersonality() {
+    CHECK(rn_board_drives_display(0x747E, 16368));      // RX 7800 XT: the board the kext writes to and drives
+    CHECK(!rn_board_drives_display(0x747E, 12272));     // RX 7700 XT: a display table but no write path
+    CHECK(rn_board_drives_display(0x747E, 0));          // size not read: the first row of the ID decides
+    CHECK(!rn_board_drives_display(0x7480, 8176));      // RX 7600: fail-closed row, no replay
+    CHECK(!rn_board_drives_display(0x7480, 16368));     // RX 7600 XT: fail-closed row, no replay
+    CHECK(!rn_board_drives_display(0x7480, 0));
+    CHECK(!rn_board_drives_display(0x1586, 16368));     // not in the ASIC table
+}
+
 int main(int argc, char **argv) {
     if (argc > 1) {
         FILE *f = fopen(argv[1], "rb");
@@ -175,6 +187,7 @@ int main(int argc, char **argv) {
     testVersions();
     testLookup();
     testBad();
+    testProbePersonality();
     testRealNavi33();
     printf(failures ? "%d FAILED\n" : "all asic tests passed\n", failures);
     return failures ? 1 : 0;
