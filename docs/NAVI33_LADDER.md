@@ -2,7 +2,9 @@
 
 State (2026-11-22): the staged RX 7600 runs recorded below have progressed through PSP/SMU, GC, SDMA, graphics and compute queues, MES, a user-client shader dispatch, RADV Vulkan compute/graphics tests, and the 14-test Metal suite (four consecutive boots after the late-attach accelerator change). These are meaningful Navi 33 compute/graphics results, but **they do not establish native display support**: the test machine's display was on another GPU, and presentation, WindowServer composition and RX 7600 framebuffer output were not tested. The production ASIC row on `main` remains fail-closed (`write_ok = 0`, `replay = nullptr`); the staged test results must not be read as permission to enable the generic write path.
 
-The 16 GB RX 7600 XT has the same device ID (`1002:7480`) and its own row, with `psp_tmr_mb` 0 until its Linux log is captured; `docs/NAVI33_RX7600XT.md` is its board guide. Nothing below has run on an XT.
+The 16 GB RX 7600 XT has the same device ID (`1002:7480`) and its own row, with its captured
+`psp_tmr_mb` of 16320 MB; `docs/NAVI33_RX7600XT.md` is its board guide. Nothing below has run on
+an XT.
 
 ## Why a ladder
 

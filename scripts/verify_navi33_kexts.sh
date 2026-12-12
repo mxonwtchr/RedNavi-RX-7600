@@ -33,6 +33,10 @@ plutil -p "$dir/RedNavi.kext/Contents/Info.plist" | grep -q '0x74801002' || {
     echo "RedNavi.kext does not match 1002:7480" >&2
     exit 1
 }
+plutil -p "$dir/RedNavi.kext/Contents/Info.plist" | grep -q 'RedNaviProbeReadOnly' || {
+    echo "RedNavi.kext has no read-only probe personality (keep the boot framebuffer on Navi 33)" >&2
+    exit 1
+}
 strings "$dir/RedNavi.kext/Contents/MacOS/RedNavi" | grep -q 'AMD Radeon RX 7600 XT' || {
     echo "the RX 7600 XT row is not in RedNavi.kext" >&2
     exit 1
@@ -57,4 +61,4 @@ if [ -f "$dir/mtl_probe" ]; then
     }
 fi
 
-echo "ok: $dir (four signed x86_64 kexts, 1002:7480, RX 7600 XT row)"
+echo "ok: $dir (four signed x86_64 kexts, 1002:7480, read-only probe, RX 7600 XT row)"

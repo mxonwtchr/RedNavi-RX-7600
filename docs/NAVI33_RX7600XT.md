@@ -34,7 +34,8 @@ real RX 7600 IP discovery capture (there is no XT capture yet), and checks that 
 `write_ok` 0 means the probe identifies the card, publishes `model` and `VRAM,totalMB`, and
 returns before the generic write stages. The only writes are the opt-in ladder, described below.
 `psp_tmr_mb` 0 means the PSP TMR offset is not known for this board; the ladder needs it for the
-`SETUP_TMR` step, so read it from the board's own Linux log first (next section).
+`SETUP_TMR` step, so read it from the board's own Linux log first (next section). The XT row
+already holds the captured 16320 MB, so this applies only when a new board row is added.
 
 ## Build
 
@@ -111,6 +112,13 @@ the boot kernel collection.
    list and the kernel add order in `config.plist`, as for the 7800 XT. The probe's
    `IOPCIPrimaryMatch` already contains `0x74801002`. Keep a USB copy of the EFI without the
    kext.
+   The kext has two personalities for the same IDs: `RedNaviProbe` in the `IOFramebuffer`
+   category (score 30000) and `RedNaviProbeReadOnly` in a category of its own (score 0).
+   `RedNaviProbe::probe` reads `RCC_CONFIG_MEMSIZE`, looks the board up, and lets only the
+   `IOFramebuffer` personality take a board whose row has `write_ok` and a display replay. Both
+   Navi 33 rows are fail-closed, so the XT registers as the read-only service and the firmware's
+   boot framebuffer stays; this is what lets a machine without an iGPU reach the desktop. The
+   7800 XT still takes the framebuffer slot.
 2. **Framebuffer and accelerator (`RedNaviFB.kext`, `RedNaviAccel2.kext`).** SIP off
    (`csr-active-config` `FF0F0000`, not in `NVRAM > Delete`), then either
    `sudo scripts/install_fb_kext.sh build/Release-navi33/RedNaviFB.kext` and
@@ -151,14 +159,17 @@ until the ladder section: the probe runs with no `rednavi_*` write arguments.
    Expected: `AMD Radeon RX 7600 XT`, `VRAM,totalMB` 16368, `write-stages` no, the Navi 33 IP
    discovery, and the VBIOS length in bytes. Save the length; it is the `vbios_size` input for a
    later build with `dmub_fw.h`. If the reported VRAM is not 16368, stop: the XT row's lookup
-   value needs the card's real number first.
-3. **Capture the PSP TMR offset on Linux.**
+   value needs the card's real number first. The service that registers is
+   `RedNaviProbeReadOnly` (match category `RedNaviProbe`): `ioreg -rc IOFramebuffer` should not
+   list RedNavi on this board, and the boot framebuffer stays. That is expected.
+3. **Re-verify the PSP TMR offset (only for a new board row).** The XT's 16320 MB is already in
+   the row. On another board, capture it from the board's own Linux log first:
    ```
    sudo dmesg > dmesg-xt.txt
    python3 tools/parse_psp_tmr.py dmesg-xt.txt
    ```
    It prints the `rednavi_psp_tmr_off_mb=<MB>` value from the card's own
-   `reserve ... for PSP TMR` line. Do not use the 16320 MB guess.
+   `reserve ... for PSP TMR` line. Do not reuse the XT value for a different board.
 4. **Rung 1.** Boot with the rung 1 arguments below, including the captured offset. One rung per
    boot; read `ladder33` from `ioreg` and `nvram rednavi-trace` after the boot.
 
