@@ -23,7 +23,7 @@ jobs:
           curl -sSL -o "$RUNNER_TEMP/vkheaders.tar.gz" \
             https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.371.tar.gz
           tar xzf "$RUNNER_TEMP/vkheaders.tar.gz" -C "$RUNNER_TEMP"
-          export C_INCLUDE_PATH="$RUNNER_TEMP/Vulkan-Headers-1.4.371/include"
+          export CPATH="$RUNNER_TEMP/Vulkan-Headers-1.4.371/include"
           make test
       - uses: actions/upload-artifact@v5
         with:
@@ -42,5 +42,5 @@ jobs:
           curl -sSL -o /tmp/vkheaders.tar.gz \
             https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.371.tar.gz
           tar xzf /tmp/vkheaders.tar.gz -C /tmp
-          export C_INCLUDE_PATH=/tmp/Vulkan-Headers-1.4.371/include
+          export CPATH=/tmp/Vulkan-Headers-1.4.371/include
           make test
