@@ -195,6 +195,9 @@ clean:
 	rm -rf build
 
 # Host tests for the pure parts of the compat layer (they run on the Mac, not in the kernel).
+# glibc hides posix_memalign and dlfcn.h's Dl_info/dladdr behind _GNU_SOURCE; macOS does not need it.
+RN_HOST_DEFS := $(if $(filter Linux,$(shell uname -s)),-D_GNU_SOURCE,)
+
 test:
 	@mkdir -p build
 	clang++ -std=c++17 -Wall -DRN_HOST_TEST -Icompat/include tests/host/compat_test.cpp tests/host/host_hooks.cpp \
@@ -218,6 +221,8 @@ test:
 	./build/smu13_metrics_test
 	clang++ -std=c++17 -Wall -Wextra -Werror -pedantic -IRedNavi tests/host/hang_recovery_test.cpp -o build/hang_recovery_test
 	./build/hang_recovery_test
+	clang -std=c11 -Wall -Wextra $(RN_HOST_DEFS) -I/opt/local/include -IRedNaviVideo tests/host/rn_vk_video_encode_test.c RedNaviVideo/rn_vk_video_encode.c -o build/rn_vk_video_encode_test
+	./build/rn_vk_video_encode_test
 	python3 -I tests/host/compare_discovery_test.py
 	python3 -I tests/host/decode_discovery_test.py
 	python3 -I tests/host/parse_psp_tmr_test.py
