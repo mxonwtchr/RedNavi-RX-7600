@@ -16,9 +16,10 @@ whose display the kext does not drive. On 2026-12-14 it merged upstream's open `
 `smu-governor` (SMU metrics decoders and governor logic), `hang-recovery` (the opt-in
 `rednavi_reset=1` ASIC reset), `metal-advanced` (render indirect command buffers behind a switch
 file) and `video-encode` (VCN encode behind `RN_VT_ENCODE_ENABLE`). It also took the later
-`feat/gop-inherit` commits, which mask the flag bit off the boot console address, and follows
-upstream `main` through its support section and the move of the full status to `docs/STATUS.md`.
-Upstream is kept as the `upstream` remote.
+`feat/gop-inherit` commits, which mask the flag bit off the boot console address, follows
+upstream `main` through its support section and the move of the full status to `docs/STATUS.md`,
+and takes the Metal performance switches from `perf/geekbench-gpu`. Upstream is kept as the
+`upstream` remote.
 
 The fork does not claim a new level of support. It makes the Navi 33 profile carry the 16 GB
 board, makes the card's firmware and a Navi 33 build reproducible, and writes down what has and
@@ -116,6 +117,16 @@ Merged from upstream's `port/video-encode` (2026-12-14, open upstream PR #37):
   submit ring), the VideoToolbox compression bridge and `docs/VCN_ENCODE.md`. The encoder path is
   off unless `RN_VT_ENCODE_ENABLE` is set, and the decode paths from `port/video-decode` are
   unchanged. Not run on hardware.
+
+Merged from upstream's `perf/geekbench-gpu` (2026-12-14, open upstream PR #41):
+
+- The Metal plug-in's host-memory and fence performance switches (`RN_BIG_CACHE_MB`, `RN_SHBUF`,
+  `RN_MANAGED_SMALL_DEV`, `RN_FENCE_SPIN_US`, `RN_MSD_MIN`, `RN_SYNC_ALWAYS` and the diagnostics).
+  They are userspace-only and change no kext path. Outside WindowServer they are on by default and
+  can be turned off per process with `RN_*=0`; WindowServer keeps the old behaviour. The kept
+  big-buffer cache is trimmed after 5 s without big-buffer activity. Upstream measured Geekbench 7
+  GPU at about 63k before and 105k after on an RX 7800 XT; not run on Navi 33, and upstream notes
+  that Feature Matching can still fail validation with or without these switches.
 
 ## Tracking upstream
 
