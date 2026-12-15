@@ -61,7 +61,8 @@ The Metal 3/4, macOS 26, video and performance results were recorded on the RX 7
 not on a Navi 33 board. They are in this fork because they are the current upstream path for
 Tahoe, not because they have been verified on an RX 7600 or RX 7600 XT.
 
-Merged from upstream's `feat/gop-inherit` (2026-12-12, still an open upstream PR):
+Merged from upstream's `feat/gop-inherit` (first 2026-12-12, updated 2026-12-14; still an open
+upstream PR):
 
 - `rn_board_display()` and the `inherit_gop` row capability. On an inherit board the probe takes
   the `IOFramebuffer` slot only when the boot console lies inside the card's BAR0, then keeps the
@@ -69,6 +70,12 @@ Merged from upstream's `feat/gop-inherit` (2026-12-12, still an open upstream PR
   `RedNavi/navi33_fb.h`). Nothing in the display engine is written.
 - The RX 7600 row enables it. The fork's RX 7600 XT row keeps `inherit_gop` 0, so the XT stays on
   the read-only probe personality and the firmware framebuffer until its own pipe is verified.
+- The update ignores bit 0 of `PE_Video.v_baseAddr` (0x830000001 on an RX 7600 with BAR0 at
+  0x830000000) in the boot-console check and in the inherit surface check; the exact comparison
+  made the inherit fail closed on that card.
+- `RedNaviAccel2` registers after the display bring-up and no longer holds the provider busy (the
+  hold stopped `createDisplayPipe` on an RX 7600), and writes the last bring-up stage to the NVRAM
+  variable `rednavi-trace-accel` for hang diagnosis.
 
 Merged from upstream's `fix/boot-hang-hardening` (2026-12-12, open upstream PR #29):
 
