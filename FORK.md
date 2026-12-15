@@ -165,7 +165,9 @@ The script fetches MacKernelSDK if needed, downloads the Navi 33 blobs from linu
 `fw/navi33/`, runs `make test`, and builds `build/Release-navi33/` with
 `RN_FW_DIR=fw/navi33 RN_FW_ASIC="Navi 33" RN_OUT_SUFFIX=-navi33`. Pass `--vbios-size BYTES` to
 also generate `dmub_fw.h` (display firmware), and `--debug` for a Debug build. The firmware step
-alone runs on any OS: `python3 scripts/fetch_navi33_firmware.py`.
+alone runs on any OS: `python3 scripts/fetch_navi33_firmware.py`. `make test` includes the Vulkan
+Video encode test, so it needs the Vulkan headers (`brew install vulkan-headers` on macOS,
+`libvulkan-dev` on Linux); the workflows install them before the tests.
 
 The same build runs on GitHub Actions: `.github/workflows/build-navi33.yml` (Actions >
 build-navi33 > Run workflow) fetches the firmware, runs the host tests, builds the Metal plug-in

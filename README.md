@@ -78,6 +78,9 @@ sh scripts/bootstrap.sh
 make DEBUG=1
 ```
 
+`make test` includes the Vulkan Video encode test, so it needs the Vulkan headers
+(`brew install vulkan-headers` on macOS, `libvulkan-dev` on Linux).
+
 ## Trying it
 
 Load `RedNavi.kext` on a machine where the 7800 XT is **not** the display you depend on. By default the probe only reads:
