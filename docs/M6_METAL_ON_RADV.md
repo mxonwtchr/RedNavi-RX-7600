@@ -260,3 +260,15 @@ Not verified: none of this has run on the card yet. To check it, play an AV1 MP4
 - The file `/Users/Shared/rednavi-vtdec-v1` brings back class version 1, as before this change.
 
 Not verified: the VP9 path and the version 2 class have not run on the card. Check with `tools/rn_vt_decode_test` on a VP9 MP4 with `RN_REQUIRE_HW=1`, then play an H.264 or HEVC file in QuickTime Player and seek: a corrupted picture after a seek or pause points at the new finish.
+
+## Advanced Metal features ported from darrenintr's fork: render ICB (2026-12-12)
+
+**Not run on hardware.** Only syntax-checked (`clang -fsyntax-only` on `RedNaviMTL/compute.m`, no new warnings).
+
+What is in: render indirect command buffers filled by the CPU (`RedNaviMTLIndirectRenderCommand` in `RedNaviMTL/rn_mtl3_icb.inc`): `drawPrimitives` and `drawIndexedPrimitives` with the command's own vertex and fragment buffers and an optional own pipeline, `executeCommandsInBuffer:withRange:` and the indirect-range form on the render encoder, and reset, copy and optimise on the blit encoder. A replayed command is the same as the app encoding the draw, so viewport, scissor, culling and depth state come from the encoder. The design follows darrenintr's ICB work (his fork's tile, archive and ICB includes), written again for our classes.
+
+New switch: the file `/Users/Shared/rednavi-render-icb`. Without it `newIndirectCommandBufferWithDescriptor:` still answers nil for render ICBs (as before), so apps fall back to their own draws.
+
+Not done, and why: tessellation fixes, mesh shaders, sparse textures, ray tracing, tile shaders and Metal 4 (MTL4 queues, argument tables) are not ported. They need work in the private translator (patch and mesh stages, acceleration-structure intrinsics) or a new Vulkan path (`VK_EXT_mesh_shader`, `VK_KHR_acceleration_structure`, sparse binding) that I could not write and test without the card. Patch and mesh draws in a render ICB are logged and skipped. GPU-written ICBs also need the translator (an ICB in an argument buffer).
+
+Test: `tools/icb_render_test.m` (build line in its header).
