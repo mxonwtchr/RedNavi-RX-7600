@@ -15,8 +15,10 @@ rules. That work brings the two-personality probe that keeps the firmware's fram
 whose display the kext does not drive. On 2026-12-14 it merged upstream's open `port/*` branches:
 `smu-governor` (SMU metrics decoders and governor logic), `hang-recovery` (the opt-in
 `rednavi_reset=1` ASIC reset), `metal-advanced` (render indirect command buffers behind a switch
-file) and `video-encode` (VCN encode behind `RN_VT_ENCODE_ENABLE`). Upstream is kept as the
-`upstream` remote.
+file) and `video-encode` (VCN encode behind `RN_VT_ENCODE_ENABLE`). It also took the later
+`feat/gop-inherit` commits, which mask the flag bit off the boot console address, and follows
+upstream `main` through its support section and the move of the full status to `docs/STATUS.md`.
+Upstream is kept as the `upstream` remote.
 
 The fork does not claim a new level of support. It makes the Navi 33 profile carry the 16 GB
 board, makes the card's firmware and a Navi 33 build reproducible, and writes down what has and
@@ -127,6 +129,9 @@ the work sits on the current probe, table, video and boot-safety lines. Several 
 fork carries were closed unmerged (#29 boot-hang hardening, #36 video decode, #37–#40 encode,
 reset, render ICBs and the SMU governor); their content is in this fork, so it will not reappear
 on `main`. `feat/metal3-metal4` and `feat/vt-av1` are ancestors of `port/video-decode`.
+Upstream `main` at `7723900` (2026-12-14) adds the support section to the README and moves the
+full status into `docs/STATUS.md`; this fork follows that layout and keeps only its own status
+notes in `FORK.md`, `docs/NAVI33_RX7600XT.md` and the hardware section of the README.
 
 Upstream `main` carries the DCN 3.2.1 live-pipe snapshot (`RedNavi/navi33_dcn321.h`) and the
 framebuffer-publication rules (`RedNavi/navi33_fb.h`). This fork also carries PR #34
