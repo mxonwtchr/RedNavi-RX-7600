@@ -64,8 +64,8 @@ The Metal 3/4, macOS 26, video and performance results were recorded on the RX 7
 not on a Navi 33 board. They are in this fork because they are the current upstream path for
 Tahoe, not because they have been verified on an RX 7600 or RX 7600 XT.
 
-Merged from upstream's `feat/gop-inherit` (first 2026-12-12, updated 2026-12-14; still an open
-upstream PR):
+Merged from upstream's `feat/gop-inherit` (first 2026-12-12, updated 2026-12-15 with upstream
+`main` at `7723900`; still an open upstream PR):
 
 - `rn_board_display()` and the `inherit_gop` row capability. On an inherit board the probe takes
   the `IOFramebuffer` slot only when the boot console lies inside the card's BAR0, then keeps the
