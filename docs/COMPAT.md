@@ -462,3 +462,16 @@ Ported from the Navi 33 fork of darrenintr (`navi33_smu_governor.h`, `navi33_smu
 - `RedNavi/smu13_governor.h`: the governor decision logic (`step`), the load meter (`LoadMeter`), thermal limits derived from the PPTable hotspot limit, and `setGfxSoftRange` (SetSoftMinByFreq / SetSoftMaxByFreq in the order that keeps min <= max). Pure code, host test `tests/host/smu13_governor_test.cpp`. Thresholds are Darren's, untuned on a 7800 XT.
 
 Left out: the kernel side of the governor (a 20 ms timer, the burst wake-up from the submit path, the soft-limit sends) and Darren's per-accelerator perf stats (`rn_accel_perf_stats.h`). The governor is therefore not reachable from any boot-arg yet; wiring it needs a load source that the compute and graphics queues of this kext already have (submits and fences), which I did not want to write without a card to test on.
+
+## GPU hang recovery (ported, not run on hardware)
+
+Until now a hung queue was reset (`rn_compute_queue_reset`, `rn_gfx_queue_reset`) and a hung card needed a reboot. This adds an opt-in ASIC reset behind the boot-arg `rednavi_reset=1` (off by default; without it nothing changes). Ideas from darrenintr's Navi 33 work (commit 905a311, "Mode1/BACO reset"), rewritten for our code and checked against the Linux sources, not copied.
+
+- **Detection.** The existing paths stay: a ring that does not drain, or a wait longer than `rednavi_hang_ms`, resets the queue. Every such reset now publishes `hang-last` on the `RedNaviProbe` node (queue, reset result, step, counters), so a recovered hang is visible too. A reset a client asked for with `RN_UC_QUEUE_RESET` is not counted as a hang.
+- **Escalation.** If the queue reset fails and `rednavi_reset=1` is set, `RedNaviProbe::asicReset` runs once per boot (policy in `RedNavi/hang_recovery.h`, host test `tests/host/hang_recovery_test.cpp`).
+- **Method.** Linux `soc21_asic_reset_method` picks Mode1 for MP1 13.0.10 (no BACO on this ASIC). `smu_v13_0_0_mode1_reset` posts `DEBUGSMC_MSG_Mode1Reset` (2) through the SMU debug mailbox (`C2PMSG_53` parameter, `C2PMSG_75` message, `C2PMSG_54` cleared; `mp_13_0_0_offset.h`), then no register access for 500 ms. We save and restore the PCI header, wait for `RCC_CONFIG_MEMSIZE` to stop reading all ones and for the PSP bootloader, then reload the PSP chain, ring, TOC, TMR, SMU and GC firmware with the boot-time stages. `gpu.no_hw_access` (like `adev->no_hw_access`) makes every register access a no-op during the window.
+- **What it does not do.** The memory hub, rings, VM contexts, IH and the display are not rebuilt. After the reset `gpuLost` is set: submits fail with `kIOReturnNotReady`, no new user clients. Reboot to get the card back. Making the engines come back live needs the whole boot sequence to be re-entrant.
+- **Observability.** `hang-recovery` on the probe node holds the stage (`idle`, `save-pci`, `smu-request`, `wait`, `restore-pci`, `wait-asic`, `reload-firmware`, `done`, `failed`), reason, rc, wait time and CP_STAT/GRBM_STATUS read before the reset. Boot values of the firmware properties are kept as `pre-reset-*`.
+- **Not run on hardware.** Message numbers and registers are from Linux; none of it has been executed on the card. A wrong reset can hang the desktop. Test steps are in the PR.
+
+Boot-args: `rednavi_reset=1` (enable the escalation), existing `rednavi_hang_ms`.

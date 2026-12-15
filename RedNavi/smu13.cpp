@@ -57,3 +57,10 @@ extern "C" int rn_smu13_read_metrics(struct rn_device *adev, u64 tableVramOff, s
     for (u32 i = 0; i < sizeof(*out) / 4; i++) w[i] = rn_vram_rd32(adev, tableVramOff + i * 4);
     return 0;
 }
+
+extern "C" int rn_smu13_send_debug(struct rn_device *adev, u32 msg, u32 param) {
+    WREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_53, param);
+    WREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_75, msg);
+    WREG32_SOC15(RN_MP1, 0, mmMP1_SMN_C2PMSG_54, 0);
+    return 0;
+}
