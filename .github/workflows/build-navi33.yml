@@ -74,6 +74,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Vulkan headers for the host test and the Metal plug-in
+        if: env.SKIP_TESTS != 'true' || env.SKIP_METAL != 'true'
+        run: |
+          # Pinned: the encode test needs the AV1 video headers, which older packages lack.
+          curl -sSL -o "$RUNNER_TEMP/vkheaders.tar.gz" \
+            https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.371.tar.gz
+          tar xzf "$RUNNER_TEMP/vkheaders.tar.gz" -C "$RUNNER_TEMP"
+          echo "C_INCLUDE_PATH=$RUNNER_TEMP/Vulkan-Headers-1.4.371/include" >> "$GITHUB_ENV"
+
       - name: Build kexts (firmware, tests, Navi 33)
         run: |
           set -eu
@@ -94,8 +103,6 @@ jobs:
         if: env.SKIP_METAL != 'true'
         run: |
           set -eu
-          brew install vulkan-headers
-          export C_INCLUDE_PATH="$(brew --prefix)/include"
           if [ "$CONFIG" = "Debug" ]; then
             make DEBUG=1 mtl RN_OUT_SUFFIX=-navi33
           else

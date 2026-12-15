@@ -18,7 +18,13 @@ jobs:
           if [ "${{ matrix.config }}" = "Debug" ]; then make DEBUG=1; else make; fi
       - name: Host tests (compat layer)
         if: matrix.config == 'Release'
-        run: make test
+        run: |
+          # Pinned: the encode test needs the AV1 video headers, which older packages lack.
+          curl -sSL -o "$RUNNER_TEMP/vkheaders.tar.gz" \
+            https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.371.tar.gz
+          tar xzf "$RUNNER_TEMP/vkheaders.tar.gz" -C "$RUNNER_TEMP"
+          export C_INCLUDE_PATH="$RUNNER_TEMP/Vulkan-Headers-1.4.371/include"
+          make test
       - uses: actions/upload-artifact@v5
         with:
           name: RedNavi-${{ matrix.config }}
@@ -31,4 +37,10 @@ jobs:
     steps:
       - uses: actions/checkout@v5
       - name: Host tests (compat layer, EDID, modes, ASIC table)
-        run: make test
+        run: |
+          # Ubuntu's libvulkan-dev is older than the AV1 video headers the encode test needs.
+          curl -sSL -o /tmp/vkheaders.tar.gz \
+            https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.371.tar.gz
+          tar xzf /tmp/vkheaders.tar.gz -C /tmp
+          export C_INCLUDE_PATH=/tmp/Vulkan-Headers-1.4.371/include
+          make test
