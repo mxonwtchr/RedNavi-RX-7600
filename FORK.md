@@ -12,7 +12,11 @@ publish the pipe the GOP lit without writing to it. It also merges upstream's
 `feat/navi33-generalize` branch, the line where upstream is now generalizing Navi 33 support, and
 follows upstream `main` through the DCN 3.2.1 live-pipe snapshot and the framebuffer-publication
 rules. That work brings the two-personality probe that keeps the firmware's framebuffer on boards
-whose display the kext does not drive. Upstream is kept as the `upstream` remote.
+whose display the kext does not drive. On 2026-12-14 it merged upstream's open `port/*` branches:
+`smu-governor` (SMU metrics decoders and governor logic), `hang-recovery` (the opt-in
+`rednavi_reset=1` ASIC reset), `metal-advanced` (render indirect command buffers behind a switch
+file) and `video-encode` (VCN encode behind `RN_VT_ENCODE_ENABLE`). Upstream is kept as the
+`upstream` remote.
 
 The fork does not claim a new level of support. It makes the Navi 33 profile carry the 16 GB
 board, makes the card's firmware and a Navi 33 build reproducible, and writes down what has and
@@ -77,6 +81,33 @@ Merged from upstream's `feat/multimonitor` (2026-12-12):
 - The hot-plug trace tooling (`tools/linux_hotplug_trace.sh`) that records what Linux writes
   and sends while a cable moves. Tooling only; it does not change the driver.
 
+Merged from upstream's `port/smu-governor` (2026-12-12, open upstream PR #40):
+
+- The SMU metrics decoders and the GFXCLK governor logic (`RedNavi/smu13_metrics.h`,
+  `RedNavi/smu13_governor.h`), the `rednavi_smu_metrics=1` decoder and their host tests. The
+  governor is not reachable from a boot-arg as a control loop; see `docs/COMPAT.md`.
+
+Merged from upstream's `port/hang-recovery` (2026-12-14, open upstream PR #38):
+
+- The opt-in ASIC reset after a hang (`rednavi_reset=1`, policy in `RedNavi/hang_recovery.h`),
+  the Mode1 reset through the SMU debug mailbox and `gpu.no_hw_access`. Off by default. The fork
+  keeps its 1024-entry VM client table and both reset diagnostics; `resetBefore` and a second
+  `resetBeforeOther` snapshot the fences of the two queues, and a dropped job clears its GPU-time
+  slot so it is not counted later.
+
+Merged from upstream's `port/metal-advanced` (2026-12-14, open upstream PR #39):
+
+- Render indirect command buffers filled by the CPU, behind the switch file
+  `/Users/Shared/rednavi-render-icb`; the procedure and its host test are in
+  `docs/M6_METAL_ON_RADV.md` and `tools/icb_render_test.m`. Not run on hardware.
+
+Merged from upstream's `port/video-encode` (2026-12-14, open upstream PR #37):
+
+- The VCN encode library (H.264, HEVC, AV1; GPU colour conversion, B-frames, the asynchronous
+  submit ring), the VideoToolbox compression bridge and `docs/VCN_ENCODE.md`. The encoder path is
+  off unless `RN_VT_ENCODE_ENABLE` is set, and the decode paths from `port/video-decode` are
+  unchanged. Not run on hardware.
+
 ## Tracking upstream
 
 Upstream's plan for this area is issue #7: a per-ASIC table keyed by the IP discovery versions,
@@ -85,8 +116,9 @@ Helemen7 has said Navi 33 (RX 7600) is the first ASIC to move onto it. `feat/nav
 was merged into upstream `main` on 2026-12-12 and this fork now follows `main`; the RX 7600 XT row
 stays in `RedNavi/asic_navi33.cpp` until upstream's own 16 GB row lands. Before starting a Navi 33
 change, fetch and merge `upstream/main`, `upstream/feat/gop-inherit`,
-`upstream/port/video-decode` and `upstream/fix/boot-hang-hardening` first, so the work sits on the
-current probe, table, video and boot-safety lines. `feat/metal3-metal4` and `feat/vt-av1` are
+`upstream/fix/boot-hang-hardening` and the open `port/*` branches (`video-decode`, `video-encode`,
+`smu-governor`, `hang-recovery`, `metal-advanced`) first, so the work sits on the current probe,
+table, video, telemetry, reset and boot-safety lines. `feat/metal3-metal4` and `feat/vt-av1` are
 ancestors of `port/video-decode`; merging the tip brings all three.
 
 Upstream `main` carries the DCN 3.2.1 live-pipe snapshot (`RedNavi/navi33_dcn321.h`) and the
