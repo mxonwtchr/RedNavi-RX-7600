@@ -122,11 +122,11 @@ with firmware manifests, register headers, `DEV_INFO` data and display profiles 
 Helemen7 has said Navi 33 (RX 7600) is the first ASIC to move onto it. `feat/navi33-generalize`
 was merged into upstream `main` on 2026-12-12 and this fork now follows `main`; the RX 7600 XT row
 stays in `RedNavi/asic_navi33.cpp` until upstream's own 16 GB row lands. Before starting a Navi 33
-change, fetch and merge `upstream/main`, `upstream/feat/gop-inherit`,
-`upstream/fix/boot-hang-hardening` and the open `port/*` branches (`video-decode`, `video-encode`,
-`smu-governor`, `hang-recovery`, `metal-advanced`) first, so the work sits on the current probe,
-table, video, telemetry, reset and boot-safety lines. `feat/metal3-metal4` and `feat/vt-av1` are
-ancestors of `port/video-decode`; merging the tip brings all three.
+change, fetch and merge `upstream/main` and the open `upstream/feat/gop-inherit` (#34) first, so
+the work sits on the current probe, table, video and boot-safety lines. Several upstream PRs this
+fork carries were closed unmerged (#29 boot-hang hardening, #36 video decode, #37–#40 encode,
+reset, render ICBs and the SMU governor); their content is in this fork, so it will not reappear
+on `main`. `feat/metal3-metal4` and `feat/vt-av1` are ancestors of `port/video-decode`.
 
 Upstream `main` carries the DCN 3.2.1 live-pipe snapshot (`RedNavi/navi33_dcn321.h`) and the
 framebuffer-publication rules (`RedNavi/navi33_fb.h`). This fork also carries PR #34
