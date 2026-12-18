@@ -128,6 +128,20 @@ Merged from upstream's `perf/geekbench-gpu` (2026-12-14, open upstream PR #41):
   GPU at about 63k before and 105k after on an RX 7800 XT; not run on Navi 33, and upstream notes
   that Feature Matching can still fail validation with or without these switches.
 
+Merged from upstream PR #42 (2026-12-18, tests only):
+
+- `tests/host/compare_discovery_test.py` reads each discovery capture in a `with` block with an
+  explicit UTF-8 encoding, so the test closes the files it opens. No driver change.
+
+Merged from upstream PR #43 (2026-12-18, stacked on `feat/gop-inherit`):
+
+- The inherited-GOP checks move into `RedNavi/navi33_gop.h`: the boot console must match the
+  exact linear DCN surface (geometry, stride, offset and length), lie inside BAR0 and stay clear
+  of the kext's VRAM. The pipe must be unlocked with no flip pending, and it is re-sampled after
+  the refresh measurement to confirm the same surface is still scanned out. `rnBootConsoleOn()`
+  gets the same geometry and bounds checks, so a malformed GOP descriptor keeps the firmware
+  framebuffer. Host tests only; not run on hardware yet. The XT row still sets `inherit_gop` 0.
+
 ## Tracking upstream
 
 Upstream's plan for this area is issue #7: a per-ASIC table keyed by the IP discovery versions,
@@ -140,6 +154,8 @@ the work sits on the current probe, table, video and boot-safety lines. Several 
 fork carries were closed unmerged (#29 boot-hang hardening, #36 video decode, #37–#40 encode,
 reset, render ICBs and the SMU governor); their content is in this fork, so it will not reappear
 on `main`. `feat/metal3-metal4` and `feat/vt-av1` are ancestors of `port/video-decode`.
+PRs #42 (test-only) and #43 (stacked on `feat/gop-inherit`) were merged from their heads on
+2026-12-18.
 Upstream `main` at `7723900` (2026-12-14) adds the support section to the README and moves the
 full status into `docs/STATUS.md`; this fork follows that layout and keeps only its own status
 notes in `FORK.md`, `docs/NAVI33_RX7600XT.md` and the hardware section of the README.
