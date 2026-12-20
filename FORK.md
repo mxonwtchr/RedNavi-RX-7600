@@ -80,6 +80,27 @@ Merged from upstream's `feat/gop-inherit` (first 2026-12-12, updated 2026-12-15 
   hold stopped `createDisplayPipe` on an RX 7600), and writes the last bring-up stage to the NVRAM
   variable `rednavi-trace-accel` for hang diagnosis.
 
+Merged from upstream's `feat/gop-inherit` update on 2026-12-19 (upstream PR #44 by darrenintr and
+its follow-up `614ab9c`; upstream PR #34 is at `614ab9c`):
+
+- `rn_gfx_ring_test()` and `rn_gfx_queue_map()` take `init33`, set when a Navi 33 boot asks for
+  both `rednavi_gc_init=1` and `rednavi_gfx_test=1`. The ring test then owns the constants and CP
+  resume stages: it checks SDMA and RLC boot, halts PFP, ME and MEC, programs the RS64 entries,
+  verifies every entry pair and the HQD readback, resumes MEC and the graphics queue, and rejects
+  a busy, faulted or scratch-mismatched pipe before submission. The MES graphics queue is used
+  only when MES reached step 5 and the queue map step 7 with fence `0x77` and no fault. Other
+  profiles keep the legacy sequence.
+- `614ab9c` clears `GCVM_L2_PROTECTION_FAULT_STATUS` before the Navi 33 direct graphics ring
+  starts, since the register keeps the first fault latched; a fault left by an earlier opt-in
+  stage is not read as this queue's.
+- `tests/host/navi33_gfx_test.cpp` runs the real ring setup against mocked registers and VRAM
+  (invalid entries, stuck processors, late faults and the GC 11.0.3 path), and
+  `docs/NAVI33_LADDER.md` documents the `gfx-init-rs64` and `gfx-init-error` properties. The
+  author reports an RX 7600 local build reaching entry mask `0xff`, pre-submit status 0, scratch
+  `0xdeadbeef`, MES step 5 and the graphics queue step 7 with fence `0x77`; that build also had
+  separate display changes. The earlier rung 4c/Vulkan run and the other ladder results in this
+  fork predate this change, and the new sequence has not been run on this fork's hardware yet.
+
 Merged from upstream's `fix/boot-hang-hardening` (2026-12-12, open upstream PR #29):
 
 - Breadcrumbs for the DMCUB load and the last mode set, a second DMCUB load, longer inbox waits
@@ -166,7 +187,9 @@ framebuffer-publication rules (`RedNavi/navi33_fb.h`). This fork also carries PR
 pipe the GOP lit at boot and publishes the surface it scans out without writing to the display
 engine. The RX 7600 row enables it; the XT row does not. The upstream PR is still open and its
 description says it has not run on hardware in that form; the design comes from darrenintr's fork,
-where it drives a GPU-composed desktop on an RX 7600.
+where it drives a GPU-composed desktop on an RX 7600. On 2026-12-19 it took in PR #44 (Navi 33
+RS64 startup) and `614ab9c` (clear a latched GCVM fault before the Navi 33 graphics ring starts);
+this fork merged that refresh.
 
 ## What it does not change
 
