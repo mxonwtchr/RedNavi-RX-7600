@@ -191,6 +191,29 @@ where it drives a GPU-composed desktop on an RX 7600. On 2026-12-19 it took in P
 RS64 startup) and `614ab9c` (clear a latched GCVM fault before the Navi 33 graphics ring starts);
 this fork merged that refresh.
 
+Merged from upstream PR #60 (insideee:fix/navi33-hw-and-teardown -> main):
+
+- Read real `GB_ADDR_CONFIG` (GC base 0 + 0x13de) instead of hardcoding the Navi 32 value, with a
+  verified per-board fallback (0x343 for Navi 33 RX 7600, 0x444 for Navi 32 RX 7800 XT) and
+  `kIOReturnNotReady` for unknown boards — never guess tiling geometry. Published as `gb-addr-config`
+  in ioreg.
+- Skip `rednavi_mmhub=1` on Navi 33 (MMHUB 3.0.2) since `mmhub_regs.h` uses 3.0.0 offsets; the XT
+  row keeps `rednavi_mmhub` unset. Fail-closed: no MMHUB writes on Navi 33.
+- Fix `CP_RB_DOORBELL_RANGE_UPPER` off-by-one in `rn_gfx_queue_map` (`(0xffu * 2) << 2`, not
+  `(0x100 * 2) << 2`).
+- Mask DCN high-address readbacks to 16 bits in `flipLatched()`, `present()` and `scannedSurface()`
+  for 48-bit MC addresses.
+- Reorder `stop()`: cancel/remove timers and `msiSrc` before freeing `modeLock`, `smuLock` and the
+  compute lock.
+
+Merged from upstream PR #68 (insideee:fix/radv-copy-buffer-oob -> main):
+
+- New `mesa-bridge/patches/0002-ac-nir-meta-cs-copy-buffer-bounds.patch`: clamps RADV's raw global
+  (`addr_user_data`) loads in `ac_nir_meta_cs_clear_copy_buffer.c` so no edge thread can over-read
+  past the source buffer into an unmapped GPU page. Stacks on the fork's `0001-radv-darwin-iokit.patch`.
+  Verified on RX 7600 (Navi 33): 187/187 exact-end copy tests and live Discord profile-image open with
+  0 data mismatches and 0 GPU VM faults. Patch file only; no firmware, headers or EDIDs committed.
+
 ## What it does not change
 
 - **`write_ok` stays 0 on both Navi 33 boards.** Flipping it would run the whole Navi 32 start
